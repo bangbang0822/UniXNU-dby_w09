@@ -56,3 +56,49 @@ This proves the tablet left the fastboot USB mode. It does not prove adb authori
 ## Next controlled step
 
 Before flashing the custom image again, produce a read-only comparison of the stock boot header and the self-built `Mu-dby_w09.img`, including header version, page size, kernel/ramdisk/DTB sizes and offsets, DTB `rootparam`/overlay compatibility, and the generated UniXNU `boot.json`. Do not touch `userdata`, do not use the 219 MB package `boot.img` for `fastboot flash boot`, and change only one image variable in the next experiment.
+
+## Follow-up: complete AVB restore
+
+After the first stock restore did not produce a stable observed result, the device was in fastboot again and the package was confirmed to contain all AVB partitions. The following additional stock writes were completed, each with `Sending ... OKAY` and `Writing ... OKAY`:
+
+```powershell
+fastboot flash vbmeta stock-restore\images\vbmeta.img
+fastboot flash vbmeta_cust stock-restore\images\vbmeta_cust.img
+fastboot flash vbmeta_hw_product stock-restore\images\vbmeta_hw_product.img
+fastboot flash vbmeta_odm stock-restore\images\vbmeta_odm.img
+fastboot flash vbmeta_system stock-restore\images\vbmeta_system.img
+fastboot flash vbmeta_vendor stock-restore\images\vbmeta_vendor.img
+fastboot flash recovery_vbmeta stock-restore\images\recovery_vbmeta.img
+fastboot flash erecovery_vbmeta stock-restore\images\erecovery_vbmeta.img
+fastboot reboot
+```
+
+The device-side read-only partition queries confirmed all eight target partitions exist and are 1 MiB. After reboot, the host observed no `fastboot` or `adb` device, while Windows continued to enumerate `USB\VID_12D1&PID_10DB` Huawei composite/HID devices with status `OK`. The owner reports repeated visible reboots; no screen capture or adb log is available, so this is recorded as an unresolved device observation rather than a successful OS boot.
+
+This experiment rules out the narrower hypothesis that only the top-level `vbmeta` image was missing from the stock restore. No further partition is flashed until a stable fastboot state or a device-side boot log is available.
+
+## Read-only boot-image comparison and gzip candidate
+
+The device was manually returned to fastboot before this comparison; `fastboot devices` reported `W3VBB22117206180 fastboot`, and no write was performed during this comparison.
+
+The Android header parser and `scripts/check-boot-image.py` printed these values:
+
+| Image | Kernel | Kernel bytes | Kernel magic | Ramdisk | DTB found |
+| --- | --- | ---: | --- | ---: | ---: |
+| stock `boot.img` | gzip | 18,378,289 B | `1f8b` | 0 B | 541,809 B at offset 18,382,848 |
+| package `boot.img` | gzip | 1,566,075 B | `1f8b` | 218,103,808 B | 359 B at offset 219,676,672 |
+| self-built `Mu-dby_w09.img` | raw | 8,388,800 B | `0106` | 5 B | 359 B at offset 8,400,896 |
+
+The source configuration confirms `kernel_compression = "none"` at `C:\Users\BangBang\Documents\uefi-sheng\Resources\Configs\dby_w09.toml:34`; the same UEFI tree uses `kernel_compression = "gzip"` for sheng at `Resources/Configs/sheng.toml:18`. The self-built image and the package image both carry header v2, 4096-byte pages, `tags_addr = 0x1e00000`, and `dtb_addr = 0x1f00000`.
+
+The Windows invocation of `scripts/check-boot-image.py` was not a pass: it printed the header values and then exited with `FileNotFoundError: [WinError 2]` because the required `mdir` executable is not installed on Windows. This limitation is recorded rather than hidden.
+
+A temporary gzip-only candidate was built in the WSL UEFI copy with:
+
+```sh
+python3 build_uefi.py -d dby_w09 -r DEBUG -c
+```
+
+The build log ended with `PROGRESS - Success`, return code `0x00000000`, and elapsed time 25 seconds. Candidate: `C:\Users\BangBang\Desktop\UniXNU-dby_w09-build-handoff-46217000438\uefi\Mu-dby_w09-gzip-debug.img`, 1,191,936 B, SHA-256 `3ee0d3bf7d51e1d84e2a396807096bb89cc03594034dd7bf393b1e6039511588`. Its header remains v2/4096-byte pages with a 1,176,258-byte gzip kernel (`1f8b`), 5-byte ramdisk, and 359-byte DTB. The temporary config was restored to `kernel_compression = "none"` after the build.
+
+This establishes a reviewable candidate for the ABL compression hypothesis; it is not a device pass and has not been flashed.
