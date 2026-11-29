@@ -255,3 +255,33 @@ That settles two questions the owner raised. First, EDL is a storage reader, so 
 On this board the region is defined as the last 32 MiB of `userdata` (`drivers/ShengUfs/NativeUfs.cpp:1274-1281`, `:1456-1464`), and `board.toml:400-401` records that `sheng-log=1` was withdrawn on 2026-11-05 because reading it back needed a `fastboot boot` reader image that never materialised. The payload flashed in this session matches that state: the boot configuration inside the payload FAT volume (`UNIXNU.TOM`, 1389 bytes) lists `-v serial=3 debug=0x14e -enable_kprintf_spam ... native-ufs-stream=0xe0 native-ufs-stream2=0x4e0 native-ufs-root=1 ... qcom-usb-debug=1` and no `sheng-log=1` or `sheng-log-replay=1`. There is therefore no persistent log on the device to read tonight, by EDL or otherwise.
 
 The console half is also documented: every historical capture in this record read the CDC console as **COM20 at 3000000 8N1 with DTR raised at enumeration** (`porting.toml:326`, `:448`, `:454`, `:500`, `:531`). Tonight the reader could not apply that line coding, because `SetCommState` is refused with `ERROR_GEN_FAILURE`, and a reader that raises DTR through `IOCTL_SERIAL_SET_DTR` and starts before the kernel prints still read zero bytes. Either the kernel stopped printing before storage came up, or the line coding is what the gadget needs. Distinguishing those two needs the panel text, which is the channel `log-capture.md:10` prescribes for this stage.
+
+## The CDC console cannot be configured from this host, so the log must come from storage
+
+Every control path that could set the gadget's line coding is refused. Measured on the live device, opening `COM3` with `GENERIC_READ|GENERIC_WRITE`:
+
+| call | result | error |
+| --- | --- | --- |
+| `DeviceIoControl(IOCTL_SERIAL_SET_BAUD_RATE, 3000000)` | `0` | `121` `ERROR_SEM_TIMEOUT` |
+| `DeviceIoControl(IOCTL_SERIAL_SET_LINE_CONTROL, 8N1)` | `0` | `121` `ERROR_SEM_TIMEOUT` |
+| `DeviceIoControl(IOCTL_SERIAL_SET_DTR)` | `1` | `0` |
+| `DeviceIoControl(IOCTL_SERIAL_SET_RTS)` | `0` | `87` `ERROR_INVALID_PARAMETER` |
+| `SetCommState` (any change) | `0` | `31` `ERROR_GEN_FAILURE` |
+| `EscapeCommFunction(SETDTR)` | `0` | `31` `ERROR_GEN_FAILURE` |
+
+Together with the earlier runs this closes the question: the port opens, DTR can be raised, and the reader still receives **0 bytes** across a 160-second window that began 16 seconds after the reboot, so the historical `COM20 @ 3000000 8N1` capture mode (`porting.toml:326`, `:448`, `:454`, `:500`, `:531`) cannot be reproduced on this host. Kernel output is therefore only available from the panel or from the persistent log region.
+
+## The persistent log is now armed
+
+`dby-torch=1` and `sheng-log=1` are both 11 characters, so the payload could be patched without moving any byte after the token and without exceeding the 1000-byte kernel-argument gate. The boot configuration lives as `UNIXNU.TOM` (1389 bytes) inside the payload's FAT volume at `/EFI/UniXN/`, and the substitution was applied there rather than to the kernel image:
+
+```text
+before: dby-torch=1 smp=1 ...
+after : sheng-log=1 smp=1 ...
+```
+
+The patched image is a copy, `payload-shenglog.img`, 218,103,808 bytes, SHA-256 `fb23d5cacd501aca6417c629b5f14e9c5e52b8bd315bb89dd183f98344571b3a`; the original `payload.img` is untouched. Re-read after patching: `args_chars 995`, `with_nul 996`, `arg_count 56`, `has sheng-log=1 True`, `has dby-torch=1 False`. It was flashed with `fastboot flash preload`, `Sending 'preload' (212992 KB) OKAY` and `Writing 'preload' OKAY`, and the kernel came up and published `1209:316d` again.
+
+`sheng-log=1` opens the region through `native_ufs_log_open` (`drivers/ShengUfs/NativeUfs.cpp:1471`), which refuses unless the reserve holds `kLogReserveBlocks + kExportBlocks` (`:1482`) and `hostLogOpen` accepts the write window (`:1488`). The window is the last 8192 4 KiB blocks of `userdata` (`kLogReserveBlocks` at `:1275`), 32 MiB, below a 256 MiB export region (`kExportBlocks` at `:1278`, 65536 blocks).
+
+Reading it needs a storage reader, and the toolkit provides the EDL side: `assets/tools/QSaharaServer.exe`, `assets/tools/fh_loader.exe`, and loaders `assets/img/dby-w09-4.0.bin` (605,816 B) and `dby-w09-4.2.bin` (605,680 B). `fastboot oem help` returns `unknown command` on this bootloader, so EDL has to be entered with the hardware key combination, not a command. The board's own decoder (`scripts/read-sheng-log.py`) and `package/linux-log` are not present in the core checkout on this machine, so a decoder has to be written from the `boot_log_header` layout in `package/BootLog.c` before the dump can be read as text.
