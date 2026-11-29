@@ -285,3 +285,26 @@ The patched image is a copy, `payload-shenglog.img`, 218,103,808 bytes, SHA-256 
 `sheng-log=1` opens the region through `native_ufs_log_open` (`drivers/ShengUfs/NativeUfs.cpp:1471`), which refuses unless the reserve holds `kLogReserveBlocks + kExportBlocks` (`:1482`) and `hostLogOpen` accepts the write window (`:1488`). The window is the last 8192 4 KiB blocks of `userdata` (`kLogReserveBlocks` at `:1275`), 32 MiB, below a 256 MiB export region (`kExportBlocks` at `:1278`, 65536 blocks).
 
 Reading it needs a storage reader, and the toolkit provides the EDL side: `assets/tools/QSaharaServer.exe`, `assets/tools/fh_loader.exe`, and loaders `assets/img/dby-w09-4.0.bin` (605,816 B) and `dby-w09-4.2.bin` (605,680 B). `fastboot oem help` returns `unknown command` on this bootloader, so EDL has to be entered with the hardware key combination, not a command. The board's own decoder (`scripts/read-sheng-log.py`) and `package/linux-log` are not present in the core checkout on this machine, so a decoder has to be written from the `boot_log_header` layout in `package/BootLog.c` before the dump can be read as text.
+
+## EDL is reachable but the dump did not complete
+
+The EDL path is usable on this unit, which is worth recording because the earlier note said `fastboot oem help` returns `unknown command`. Individual vendor commands still work:
+
+```text
+fastboot oem edl -> OKAY
+```
+
+That command is what put the tablet into `9008`, and Windows then enumerated `USB\VID_05C6&PID_9008\6&122A21D7&0&1`. Without a driver the node sits in `Status: Error` with no COM port; the toolkit ships `assets/driver/qcdriver/qcdriver.exe` (21,796,224 bytes), and after the owner ran it as administrator the node became `Qualcomm HS-USB QDLoader 9008 (COM4)`, registered as `\Device\QCUSB_COM4_1`.
+
+The tools are `assets/tools/QSaharaServer.exe`, `assets/tools/fh_loader.exe` (base 23.06.20.17.11), and the loaders `assets/img/dby-w09-4.2.bin` (605,680 bytes) and `dby-w09-4.0.bin` (605,816 bytes).
+
+Two failures stopped the dump:
+
+1. `QSaharaServer -p \\.\COM4 -s 13:dby-w09-4.2.bin -t 60` transferred the loader and logged `Sahara protocol completed`, but with `is_ack_successful:1387 Invalid status field 40` and then `SAHARA_RESET`. A second attempt with `dby-w09-4.0.bin` failed outright with a channel upload error. So the loader did not stay resident and firehose was never entered cleanly.
+2. `fh_loader --port=\\.\COM4 --getstorageinfo=... --zlpawarehost=1 --memoryname=ufs --noprompt` opened the handle (`port_fd=0x134`) but aborted twice with `It took 10.00000000 seconds to open port. Which is longer than 3.000`, a hard-coded check with no override in this build, and then `ReadPort: Could not read from '\\.\COM4' ... Your device is probably *not* on this port`.
+
+After those attempts `QSaharaServer` could no longer open the port at all (`usb_port_connect:98 ... occupied?`), and no `fh_loader` or `QSaharaServer` process was left running, so the port itself is in a bad state rather than held by a process. Recovering it needs the device re-entered into EDL, which on this unit is either `fastboot oem edl` from fastboot or the volume-key combination.
+
+Two consequences for the next attempt: run the whole sequence as one script so nothing between sahara and the read can idle the port, and prefer a self-written firehose client over `fh_loader` if the three-second open check keeps firing, because the protocol is plain XML requests answered with `<response value="ACK"/>` and the read is a `<read SECTOR_SIZE_IN_BYTES="4096" num_partitions="N" physical_partition_number="0" start_sector="S"/>`.
+
+The log region itself is already armed on the device: the flashed payload carries `sheng-log=1`, and the writer places its window in the last 8192 4 KiB blocks of `userdata`. Its header is `struct boot_log_header` in `package/BootLog.c`, magic `"SHLOG001"`, with `msg_first = 1`, `msg_blocks = 32`, `slot_first = 33`, `slot_blocks = 16`, plus `rounds`, `write_errors`, `state`, `gpt_open` and `gpt_last`, which is exactly the evidence needed to say whether UFS ever opened the write window.
