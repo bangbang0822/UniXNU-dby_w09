@@ -160,3 +160,31 @@ Evidence chain:
 This supersedes the earlier assumption that AVB or the payload was blocking the handoff. The previous stub-DTB image returned to fastboot because ABL could not apply the stock `dtbo` overlays over it; AVB flags were a separate variable and did not change that outcome.
 
 The kernel still does not start, and the immediate reason is that `preload` currently holds the restored stock Huawei image rather than the UniXNU payload. The intended payload is `images/ipados-17.7.11-21H461/dby_w09/payload/payload.img`, 218,103,808 bytes, SHA-256 `6b0cc6ca17ffd19150c7a4999b0daad5fe42801f6d08a1068359e081a3a770ef`. Flashing that payload is the next single-variable step.
+
+## Kernel reached: the payload was the second missing piece
+
+The first attempt with the stock DTB reached the UEFI boot manager but could not start a kernel, because `preload` still held the restored Huawei image. The UEFI boot manager fallback screen is what the owner saw at that point, not a crash.
+
+The payload was then written without touching any other partition:
+
+```powershell
+fastboot flash preload images\ipados-17.7.11-21H461\dby_w09\payload\payload.img
+```
+
+`Sending 'preload' (212992 KB) OKAY` and `Writing 'preload' OKAY`. The image is 218,103,808 bytes, SHA-256 `6b0cc6ca17ffd19150c7a4999b0daad5fe42801f6d08a1068359e081a3a770ef`.
+
+After `fastboot reboot` the host watched USB enumeration every five seconds for 78 seconds. Starting about 7 seconds after the reboot, `VID_1209&PID_316D` enumerated continuously alongside the Huawei composite device, and `Win32_SerialPort` reported `COM3`. `1209:316d` is the XNU CDC-ACM console from `docs/flash-runbook-2026-11-15.md`, so this is host-side evidence that the kernel started and published its console gadget. The owner independently reported the kernel starting.
+
+The console was not readable at that moment: a reader that opened `\\.\COM3` failed with `CreateFile` error `2` because the port had already disappeared, and the owner had manually returned the tablet to fastboot. The runbook explains the electrical side (`pump()` returns early while `d->dtr` is 0, and `dtr` is only set by the host's `SET_CONTROL_LINE_STATE`), so the correct reader must open the port the moment it appears, raise `DTR` and `RTS` through `EscapeCommFunction`, and reopen on disconnect. This repository has no `tools/` directory, so the reader used for the next attempt is a standalone host script rather than a tracked tool.
+
+## State after this session stage
+
+| Item | Value |
+| --- | --- |
+| `boot` | `Mu-dby_w09-stockdtb-debug.img`, 8,945,664 B, SHA-256 `5655f75e7104a1579e729fe0a25bb2eb5b778e2bd79eba19742b4c45aa793047` |
+| `preload` | UniXNU `payload.img`, 218,103,808 B, SHA-256 `6b0cc6ca17ffd19150c7a4999b0daad5fe42801f6d08a1068359e081a3a770ef` |
+| `dtbo`, `vbmeta*`, `super`, `version`, firmware | full stock Huawei HarmonyOS 2.0, restored by the owner-run toolkit (43 partitions, 0 failures) |
+| `userdata` | never written in any step of this session |
+| Restore path | `fastboot flash boot stock-boot\boot.img`; full stock restore from `C:\Users\BangBang\Desktop\UniXNU-dby_w09-full-stock-restore` |
+
+The UEFI side still needs a durable fix rather than a build-tree experiment: the 541,809-byte DTB currently lives only in the WSL UEFI checkout as `Resources/DTBs/dby_w09-stock.dtb`, and `Resources/Configs/dby_w09.toml` was restored to the 359-byte stub after the build. Any rebuild from that config reproduces the old fastboot failure.
