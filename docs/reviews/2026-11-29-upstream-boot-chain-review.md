@@ -308,3 +308,24 @@ After those attempts `QSaharaServer` could no longer open the port at all (`usb_
 Two consequences for the next attempt: run the whole sequence as one script so nothing between sahara and the read can idle the port, and prefer a self-written firehose client over `fh_loader` if the three-second open check keeps firing, because the protocol is plain XML requests answered with `<response value="ACK"/>` and the read is a `<read SECTOR_SIZE_IN_BYTES="4096" num_partitions="N" physical_partition_number="0" start_sector="S"/>`.
 
 The log region itself is already armed on the device: the flashed payload carries `sheng-log=1`, and the writer places its window in the last 8192 4 KiB blocks of `userdata`. Its header is `struct boot_log_header` in `package/BootLog.c`, magic `"SHLOG001"`, with `msg_first = 1`, `msg_blocks = 32`, `slot_first = 33`, `slot_blocks = 16`, plus `rounds`, `write_errors`, `state`, `gpt_open` and `gpt_last`, which is exactly the evidence needed to say whether UFS ever opened the write window.
+
+## Correction: the Data seed UUID is not the current blocker
+
+An earlier attempt in this session changed `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` in both defconfigs from `2138CDAC-F86A-4DED-9EF1-09F27363DB2A` to `28344E62-DB20-4773-9A7C-FD300C7715AB` on the theory that the kernel had been built with a UUID that no longer matched the packed seed. That theory is wrong and the change was reverted in `1d60e5f` (revert of `52e23e7`).
+
+What the binaries actually contain, measured on the payload built by run 46217000438:
+
+| Location | UUID found |
+| --- | --- |
+| `kernel.macho` at payload offset 16612233 | `65F91590-5125-4B45-A1A7-8EBC73BE7542` |
+| `/EFI/UniXN/Payloads/scratch-data.img` at payload offset 14775424 | `28344E62-DB20-4773-9A7C-FD300C7715AB` |
+| `kernel.adt` | neither |
+| whole payload | `2138CDAC-...` does not appear at all |
+
+The build's own seed artifact agrees with the kernel, not with the defconfig: `inputs.json` next to `data.dbr` records `"data_volume_uuid": "65F91590-5125-4B45-A1A7-8EBC73BE7542"`, and `data.dbr` (1073280 bytes, sha256 `3071d9c3f411136ca7788ccb5562f0cb04054da88953d7e6f7732cf54e339317`) is byte-identical to the `scratch-data.img` the payload packs.
+
+The defconfig value is inert for this key because the core rewrites it: `runtime.py:111-118` compares the seed identity with `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` and, when they differ, substitutes the value into the generated `.config` before writing `inputs.json` (`:128`). A stale defconfig line therefore never reaches `build/xnu/owner-data-volume.h`, which is why the kernel carries the seed's identity while the checked-in defconfig still shows the old one. Editing that line cannot change the kernel, and it must not be used as evidence that the mount would fail.
+
+The one ASCII UUID inside the packed seed, `28344E62-...` at byte 176256, sits in an otherwise zero-filled region and is not the identity the kernel looks up; APFS stores UUIDs as binary fields, so an ASCII occurrence is some structure's text copy rather than the volume identity.
+
+Net effect: the `offline scratch Data mount failed: 2` hypothesis is withdrawn. The reason the kernel does not reach user space is still unidentified, and the next discriminating evidence remains the panel text, since the CDC console is unreachable from this host and the EDL log dump did not complete.
