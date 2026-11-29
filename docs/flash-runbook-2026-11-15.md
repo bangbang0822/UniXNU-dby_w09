@@ -61,7 +61,7 @@ console for the rest of the boot: read from the machine that owns the device, an
 | row | settles |
 |---|---|
 | `[pa] pins before: scl119=0x... sda120=0x... qup3=N` | the smart-PA pin ids. `func1` on both pins and their presence in the `qup3` count is the measurement `porting.toml`'s audio limit is waiting for; a pair the bootloader did not mux shows up as a count that excludes them |
-| `offline scratch Data mount` | whether the packed seed's volume UUID matches `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` (`2138CDAC-F86A-4DED-9EF1-09F27363DB2A`). A mismatch panics with `offline scratch Data mount failed: 2` |
+| `offline scratch Data mount` | whether the packed seed's volume UUID matches `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` (`28344E62-DB20-4773-9A7C-FD300C7715AB`). A mismatch panics with `offline scratch Data mount failed: 2` |
 | the PMGR stand-in row | that `pmgr=2` reached the kernel and the linked `sheng_pmgr_run` ran; its absence is the AMFI `No PMGR` panic instead |
 | UFS root rows | that the whole-userdata window opened with the block size the device answered |
 | AudioReach/GPR rows | whether the DSP handshake and the playback ladder get past `dby-audio=2` |
