@@ -207,3 +207,36 @@ So the working reader opens `\\.\COM<n>` with `GENERIC_READ|GENERIC_WRITE`, sets
 Raising DTR on an already-booted kernel is not enough: the gadget drops everything written before the flag is set, so a reader that attaches late measures itself. A 25-second read of the live, booted kernel with DTR raised returned **0 bytes**, which is consistent with the boot log having already been discarded rather than with a silent kernel. Capturing the boot therefore requires the reader to be polling the port before the device restarts.
 
 A second operational detail: a reader killed while holding the port leaves it unusable for the next open (`CreateFile` returns `5` `ERROR_ACCESS_DENIED`) even after the owning process is gone; retrying a few seconds later succeeds. Kill readers by their `python.exe` PID, not only the shell job.
+
+## Reproducing the working UEFI boot image
+
+The image that finally reached the kernel was built from the UEFI checkout with one change against the tracked configuration. The exact sequence, run inside WSL at `/root/uefi-dby_w09` with the venv at `/root/uefi-venv` activated:
+
+```sh
+# 1. take the base device tree out of the stock boot image
+#    stock boot.img: header v2, page 4096, kernel_size 18378289, ramdisk_size 0
+#    dtb region starts at 18382848; the FDT itself is 541809 bytes
+python3 - <<'PY'
+import struct, pathlib
+# stock-boot/boot.img is the boot image extracted from the HarmonyOS package images
+b = pathlib.Path('stock-boot/boot.img').read_bytes()
+total = struct.unpack_from('>I', b, 18382848 + 4)[0]
+pathlib.Path('Resources/DTBs/dby_w09-stock.dtb').write_bytes(b[18382848:18382848 + total])
+PY
+
+# 2. point the boot-image DTB at it (temporarily; restore afterwards)
+sed -i 's|dtb            = "Resources/DTBs/dby_w09.dtb"|dtb            = "Resources/DTBs/dby_w09-stock.dtb"|' Resources/Configs/dby_w09.toml
+
+# 3. build
+python3 build_uefi.py -d dby_w09 -r DEBUG -c
+```
+
+The build reports `PROGRESS - Success`, `0053 Images Verified`, about 22 seconds, and produces `Mu-dby_w09.img` at 8,945,664 bytes with header v2, raw kernel 8,388,800 bytes, `dtb_size = 541809` and `dtb_addr = 0x1f00000`; SHA-256 `5655f75e7104a1579e729fe0a25bb2eb5b778e2bd79eba19742b4c45aa793047`.
+
+Two traps in that sequence: the `sed` must be reverted if the tree is reused for other purposes, and the firmware volume must stay on the `DEBUG` configuration, because the `RELEASE` link still fails with `undefined symbol: BaseDebugLibSerialPortConstructor` (recorded in `docs/reviews/cold-build-failure-log.md`).
+
+## Next blocker: the kernel does not attach UFS
+
+The kernel starts and publishes `1209:316d` as `COM3`, but its console output is not routed to that gadget: a reader that opened the port at 22:06:11, about 16 seconds after the reboot and therefore before the kernel had produced its later output, raised DTR through `IOCTL_SERIAL_SET_DTR` successfully and then read **0 bytes** for the remaining 143 seconds of its window. The payload does carry `serial=3 debug=0x14e -enable_kprintf_spam` (offset 142,638,319 of `payload.img`), so the arguments are present and the silence is not explained by missing console arguments. The owner reports the kernel log is visible on the tablet screen and that UFS does not attach.
+
+That makes the visibility of kernel output a kernel-side problem rather than a host-side one, and it makes the on-screen text the only current source of evidence for the UFS failure. The next diagnostic step is therefore to read the on-screen log for the UFS driver rows, not to change the flash layout again. `panic_screen = true` keeps a panic on the panel, so a panic would be legible there instead of looping.
