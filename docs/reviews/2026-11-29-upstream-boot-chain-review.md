@@ -356,3 +356,28 @@ Preconditions before the write, all still to be met at the time of this note:
 2. `lzfse` must be installed for the Linux decoder (`pip install --break-system-packages lzfse`), since Ubuntu 24.04 marks the interpreter externally managed.
 3. The built image must be verified: `SHNGROOT` magic, version 1, two windows (`OS`, `SystemOS`), image size inside the partition capacity.
 4. The live `userdata` geometry must be read from the device before flashing; the record holds two disagreeing capacity figures (`porting.toml:266` notes the backup GPT implies 114,521,276,416 bytes while a `fastboot` query reported 87,595,810,816 bytes), so the number used for the write comes from the device at flash time, not from this record.
+
+## Recovery: the SHNGROOT image was rebuilt and written back, and the tablet reached the desktop
+
+This closes the failure the earlier sections describe. The owner approved one `userdata` write, the root image was rebuilt from the pinned restore, verified, written, and the tablet booted into the iPadOS desktop.
+
+What was done, in order, with the numbers that make it repeatable:
+
+1. **Fetched the two IPSW members** that the root image needs. `unixnu ipsw fetch 'Cryptex1,SystemOS' OS -D <device>` downloaded and decoded them into `/root/UniXNU/out/ipsw/21H461/`: `044-76040-038.dmg` (the `OS` disk, 5,157,406,069 bytes) and `044-76034-038.dmg` (the `Cryptex1,SystemOS` cryptex, 3,303,014,400 bytes). The Apple CDN answered `HTTP 206` to range requests and delivered at roughly 1.2 to 3.6 MB/s; the two members took about an hour. `lzfse` had to be installed first (`pip install --break-system-packages lzfse`) because Ubuntu 24.04 marks the interpreter externally managed, and the Linux decoder needs it for the OS image's LZFSE chunks.
+2. **Built the image** with `unixnu build userdata -D <device>`. It reported `image 9382658048 bytes (8.74 GiB) in a partition of 114521276416 bytes`, `OS 6077580800 bytes at 0x100000 sha256 e5634d04a8ac35f024845f583394e0a35deb26a04cb0c00286a8674e25a9a4f2`, `SystemOS 3303014400 bytes at 0x16a600000 sha256 b4908cde41d23e6bc05e6af51a2c9eeb00cf0f863a6a18b1600c96a3fd70414f`. Capacity comes from `board.toml [userdata]` alone (`(30692863-2733568+1) x 4096`), so no `fastboot` query was needed.
+3. **Verified before writing**: `SHNGROOT` magic, version 1, two windows, `image_bytes` equal to the file size, the 4 KiB manifest digest, and each window's own SHA-256 recomputed from the file. Both windows are 1 MiB aligned, inside the image, 512-byte block size with the read-only flag set. Result `PASS`, 9,382,658,048 bytes, SHA-256 `fd43ee7035ce185ce4215ac93fdc006fd784a54b3b7442e21457c226cbe03093`.
+4. **Wrote it to `userdata`** and restored the normal payload to `preload` in the same session, then rebooted. The tablet came up and the owner reported reaching the desktop.
+
+### The fastboot defect that nearly blocked the write
+
+`fastboot` 37.0.0 and 37.0.3 crash on this write with `libc++abi: terminating due to uncaught exception of type std::bad_alloc`, after logging `Fetching super (offset=0, size=100000) FAILED` and `Failed to fetch first 1048576 bytes of super partition`. The cause is not the 9.4 GB file: the identical file flashed to `cache` on the same device and the same build produced no crash, only `Sending sparse 'cache' 1/12` followed by `FAILED (remote: 'Error flashing partition : Volume Full')`, which is the expected refusal for a 104 MiB partition. So the abort is specific to how 37.x resolves `userdata` as a possibly-logical partition and then sizes an allocation for the whole 114.5 GB partition after the `super` query fails.
+
+`platform-tools r33.0.3` (`fastboot version 33.0.3-8952118`) performs the same write without incident: `Sending sparse 'userdata' 1/12 ... 12/12", every chunk `OKAY`, `Finished. Total time: 211.954s`. Keep that older binary for any multi-gigabyte partition write on this tablet; the 37.x line is still fine for the 208 MiB payload and the 96 MiB boot image.
+
+### What this confirms and what it does not
+
+Confirmed: the failure was a missing root image, and restoring it restores the boot. The clean restore had erased it, exactly as the earlier section reasoned, and the third-party package's layout (its window on a dedicated `UniXNU` partition) is why that unit never lost it.
+
+Not fixed, and now the most important open item: this repository keeps the root window inside the system `userdata` partition (`board.toml:64-65`, `first_lba = 0x29B600`, `last_lba = 0x1D455FF`), which the vendor restore clears. Every future full restore or `clear data` will destroy the root image again and require this whole rebuild. The structural alternative is recorded in the issue report but not started, because it needs repartitioning and a separate approval.
+
+Recovery cost, measured once: about an hour to fetch the members, a few minutes to build and verify, four minutes to write, plus the 141 MB payload write.

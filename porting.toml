@@ -347,6 +347,14 @@ reference = ".github/workflows/package.yml"
 command = "GitHub Actions workflow_dispatch runs 45829828436 (macos-26), 45832346714, 45834952200, 45838105298 and 45840910709 (macos-15); ipados-17.7.11-21H461, init_data=false"
 revision = "0631ceb9e113aa88da155f449d757873faec64be"
 result = "All five corrected runs ended before the first workflow step because GitHub did not assign a hosted runner; each job has an empty runner name and no step output. The GitHub status page reported Actions operational. No kernel or payload was built. No device was connected, flashed or observed. Retry when a hosted macOS runner can be acquired."
+
+[[area.evidence]]
+kind = "device"
+reference = "https://unixnu.com/guide/userdata"
+command = "unixnu ipsw fetch 'Cryptex1,SystemOS' OS -D <device>; unixnu build userdata -D <device>; fastboot r33.0.3 flash userdata userdata-root.img; fastboot flash preload payload.img; fastboot reboot"
+revision = "99076b3ba8e53d3b8be2d41aafaf5eb20261c180"
+result = "2026-11-30: the clean-restore regression is closed on hardware. The owner-run toolkit used `clean, keep_unlock` and cleared userdata (`MatePad11Toolkit_v3.3.4/logs/20261129.log:13,125-129`), removing the SHNGROOT root image that `native-ufs-root=1` requires at the partition's first block. Rebuilding from the pinned 21H461 restore produced `userdata-root.img` of 9382658048 bytes (8.74 GiB): `OS` 6077580800 bytes at 0x100000 (sha256 e5634d04a8ac35f024845f583394e0a35deb26a04cb0c00286a8674e25a9a4f2) and `SystemOS` 3303014400 bytes at 0x16a600000 (sha256 b4908cde41d23e6bc05e6af51a2c9eeb00cf0f863a6a18b1600c96a3fd70414f); magic, version, per-window digests, 1 MiB alignment and bounds were verified before writing. fastboot 37.0.0/37.0.3 abort this write with `std::bad_alloc` after the `fetch super` failure, while the identical file flashed to `cache` returned only `Volume Full`, so the abort is in 37.x's userdata sizing and not in the image; platform-tools r33.0.3 wrote it as 12 sparse chunks, all `OKAY`, in 211.954s. The tablet booted to the desktop. The structural weakness remains: the window sits in the system userdata partition, so any future vendor restore or clear-data repeats this."
+
 [[area]]
 id = "display"
 status = "device-verified"
