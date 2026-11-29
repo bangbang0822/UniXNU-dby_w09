@@ -135,6 +135,35 @@ This finding supersedes the old §6 table row saying “Full stock firmware rest
 
 ---
 
+## 6.2 Why another DBY-W09 package does not hit this: the root window lives on a different partition
+
+The owner supplied a third-party package, `DBY_W09_UNIXNU_BETA1.zip` (99,417,939 bytes, 639 entries). It answers the "others did not hit this" question, and the answer is not a different kernel or different boot arguments.
+
+**The image is not the difference.** Its `images/payload.img` is 218,103,808 bytes with SHA-256 `3189d99900620b85541bb20cf26ab0f7d5e4a34ca110b5dbe46dbbe6b254589e` (ours is `6b0cc6ca…a3a770ef`, so the two payloads are not byte-identical), but the boot configuration inside it is **identical to ours**: `EFI/UniXUN/UNIXNU.TOM`, 1389 bytes, SHA-256 prefix `f5c1e479`, 995 characters, 56 arguments, and it carries the same `native-ufs-root=1`, `offline-apfs-load=1`, `sheng-data-persist=2` and `sheng-data-reset=1`. It also ships the same `seed/data.dbr` size (1,073,280 bytes, `DBRDISK1`) and a `kernel.macho` of the same 126,947,328 bytes. So the third-party image expects a `SHNGROOT` root image exactly as ours does.
+
+**The configuration difference is the partition the window points at.** Comparing the `[userdata]` tables of the two device repositories:
+
+| | BETA1 (`device/board.toml`) | This repository (`board.toml`) |
+| --- | --- | --- |
+| `first_lba` | `4476928` | `2733568` (`0x29B600`) |
+| `last_lba` | `17589247` | `30692863` (`0x1D455FF`) |
+| partition it names | a dedicated **`UniXNU`** partition | the system **`userdata`** partition |
+
+Their `docs/刷机步骤.md:9-15` states the target machine's own table: `sda40` is userdata (6.66 GiB), **`sda42` is `UniXNU`** — 53,687,091,200 bytes (50 GiB), `PARTUUID d01fb686-…`, LBA 4,478,464–17,585,663 — and `sda43` is Ubuntu (50 GiB). Their line 27 assigns `userdata-root.img` to `sda42`, and line 30 says the image size follows `board.toml`'s `[userdata]`, "so it must be built with the configuration that points at the UniXNU interval".
+
+Their documentation also warns explicitly against the command that the core prints: `unixnu build userdata` ends by printing `fastboot flash userdata …`, and line 32 says **that line must not be copied on their machine because it targets `sda40`, the HarmonyOS data partition**; the image goes to `sda42` through 9008 or `dd` instead. Line 88 repeats it in the "never do this" table. Verification is line 64: read the first 8 bytes of the target and expect `SHNGROOT`.
+
+**Consequence.** The third-party build keeps its root image in a partition that a vendor recovery never writes, so a stock restore cannot destroy it. This repository's window (`2733568`–`30692863`) is the system `userdata` partition, which is exactly what the owner's `clean` toolkit run cleared (`MatePad11Toolkit_v3.3.4/logs/20261129.log:13,125-129`). The same kernel, the same arguments and the same `SHNGROOT` requirement, but the root image sits inside the one partition that a factory restore wipes — that is why this tablet failed where the other did not.
+
+Two options follow, and they are not equivalent:
+
+* **Immediate recovery (owner-approved):** rebuild `userdata-root.img` against this board's `[userdata]` window and write it to `userdata`. This restores the port but keeps the fragility: every future stock restore or `clear data` erases the root image again.
+* **Structural fix (not approved, not started):** move the window to a dedicated partition, as BETA1 does. This tablet's GPT has no `UniXNU` partition (`porting.toml:1345` lists every LUN 0 entry and none is named that), so it would require repartitioning, which is a destructive, separately-approved operation.
+
+The rest of this document keeps the recovery path. The structural option is recorded so the fragility is not rediscovered after the next stock restore.
+
+---
+
 ## 7. Remaining hypotheses after the clean-restore regression
 
 **H1 — `userdata` no longer begins with a valid SHNGROOT v1 manifest (leading; unconfirmed by live read).** Verify with the read-only `native-ufs-probe=10` path above. Do not begin with controller cold-init.
