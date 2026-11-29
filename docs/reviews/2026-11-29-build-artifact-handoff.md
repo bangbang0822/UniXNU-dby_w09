@@ -8,10 +8,10 @@ Gitee remote: https://gitee.com/uni-xnu-dby-w09/UniXNU-dby_w09
 
 ## Final build evidence
 
-- GitHub package run [46217000438](https://github.com/bangbang0822/UniXNU-dby_w09/actions/runs/46217000438) completed with `success` at commit `d8c58b35375818105522fc9c91a5f87dde6f2132`. Every package step passed, including `bootstrap kernel and prelinked candidate`, `package`, image upload and cleanup. The run took about 42 minutes.
+- GitHub package run [46217000438](https://github.com/bangbang0822/UniXNU-dby_w09/actions/runs/46217000438) completed with `success` at commit `d8c58b35375818105522fc9c91a5f87dde6f2132`. The `package` job succeeded; its three post-run steps (`runtime log`, `preserve generated Data seed`, `actions/cache/save`) were skipped because the preserved seed and existing upload path were reused. The run took about 42 minutes.
 - The DTB correction is the verified packaging fix: `scripts/check-dby_w09.py` stages the firmware DTB, `board.toml [bootimg] dtb` selects it, and `scripts/package.sh` no longer passes unsupported `release --dtb`. The previous failures are recorded in `docs/reviews/cold-build-failure-log.md` for runs `46174253067` and `46209406773`.
 - Local gates at the handoff point: `scripts/check-repository.py` reported 491 checks passed; the board preflight reported 50 memory descriptors, 0 static errors and 0 missing vendor inputs; the core porting checker reported 16 structured areas checked.
-- Cache optimization commit `b8c213a` is pushed and its first hosted validation run `46220454601` was cancelled after the successful old build was accepted for development. The optimization remains code-reviewed but has no hosted cache-hit result yet.
+- Cache optimization commit `b8c213a` is pushed and its first hosted validation run `46220454601` was cancelled after the successful old build was accepted for development. The optimization is locally checked only (no independent review) and has no hosted cache-hit result yet.
 
 ## Artifact register
 
@@ -25,6 +25,8 @@ The source artifact set is GitHub run [46217000438](https://github.com/bangbang0
 | `installation-seed-ipados-17.7.11-21H461` | `15292779259` | 575,875 bytes | 2026-11-30 | Stored separately in the restricted desktop seed directory | Excluded from Git by `AGENTS.md:32` and `.gitignore` |
 
 The public desktop bundle has `ARTIFACT-MANIFEST.sha256`. The separately stored seed has `SEED-MANIFEST.sha256`. The manifests identify files without copying the seed into the repository.
+
+The hosted artifacts expire within about 24 hours (images, rebuilt inputs and seed at `2026-11-30T03:23Z`; the GPU addon at `2026-12-06T03:23Z`), so the local desktop bundle is the durable copy. A local combined archive that also contains the Data seed stays outside Git and must never be uploaded to Gitee, GitHub, chat or shared storage.
 
 ## Protected inputs and the explicit exclusion reason
 
@@ -58,7 +60,7 @@ The exact first fatal text and run links remain in `docs/reviews/cold-build-fail
 | `46174253067` | Boot image assembly had no firmware DTB: `device tree (--dtb) not found: None`. | Stage the firmware DTB in preflight and declare `[bootimg] dtb` in the board. |
 | `46209406773` | Passing `--dtb` directly to `unixnu release` failed with `unrecognized arguments`. | Remove the unsupported release option and use the core-supported board `[bootimg] dtb` route. |
 | `46217000438` | The corrected package path needed final hosted verification. | Full package passed, including payload, firmware and boot image assembly. |
-| `46220454601` | The first cache optimization run duplicated work after the old successful artifact set was accepted. | Cancelled after the old run was verified; future use is covered by the keyed, hash-validated cache workflow in `b8c213a`. |
+| `46220454601` | The first cache optimization run duplicated work after the old successful artifact set was accepted. | Cancelled after the old run was verified; future reuse is intended to be covered by the keyed, hash-validated cache workflow in `b8c213a`, whose hosted cache-hit validation is still pending. |
 
 ## Change register
 
