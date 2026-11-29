@@ -126,3 +126,9 @@ The owner authorized a full restore from `DBY_W09_HarmonyOS_2.0_By_MuxMu(1).zip`
 All 43 transfers and writes returned `OKAY`, including `super` in seven sparse chunks, followed by `fastboot reboot`. After reboot, eight checks over approximately 40 seconds reported Huawei USB `VID_12D1&PID_10DB` and no fastboot device. `adb devices -l` remained empty because adb authorization was not available. This is host-side evidence that the tablet left fastboot on the full stock package. The screen state and user-space boot are still device-side observations.
 
 The full restore establishes the stock HarmonyOS 2.0 DBY-W09 baseline. The next UniXNU experiment must start from this baseline and change one boot variable at a time. The gzip UEFI candidate remains unflashed.
+
+## Post-restore owner observation
+
+After the full stock restore and reboot, the owner still reported repeated visible reboots. Host-side monitoring for approximately 60 seconds consistently saw Huawei USB `VID_12D1&PID_10DB`, with no fastboot device and no USB disappearance. `adb devices -l` remained empty because adb authorization was unavailable.
+
+The full stock restore therefore did not resolve the owner's visible symptom. The host evidence does not show a bootloader return or a USB-level whole-device reboot during the monitoring window. A device-side screen observation or boot log is required before selecting another flash variable.
