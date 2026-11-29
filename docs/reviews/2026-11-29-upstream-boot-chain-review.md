@@ -188,3 +188,22 @@ The console was not readable at that moment: a reader that opened `\\.\COM3` fai
 | Restore path | `fastboot flash boot stock-boot\boot.img`; full stock restore from `C:\Users\BangBang\Desktop\UniXNU-dby_w09-full-stock-restore` |
 
 The UEFI side still needs a durable fix rather than a build-tree experiment: the 541,809-byte DTB currently lives only in the WSL UEFI checkout as `Resources/DTBs/dby_w09-stock.dtb`, and `Resources/Configs/dby_w09.toml` was restored to the 359-byte stub after the build. Any rebuild from that config reproduces the old fastboot failure.
+
+## Console access: the DTR path that actually works on this unit
+
+`docs/flash-runbook-2026-11-15.md` says the CDC-ACM gadget only queues IN transfers once the host has raised DTR, and prescribes `EscapeCommFunction` for that. On this unit that call is rejected, and the IOCTL form is not:
+
+| call | result | error |
+| --- | --- | --- |
+| `GetCommState` | `1` (ok) | `0`; reported `baud 115200`, `fDtrControl 0`, `fRtsControl 1` |
+| `SetCommState` (any DCB change) | `0` | `31` `ERROR_GEN_FAILURE`; matches the runbook's note that the device refuses it |
+| `EscapeCommFunction(SETDTR)` | `0` | `31` `ERROR_GEN_FAILURE` |
+| `EscapeCommFunction(SETRTS)` | `1` | `0` |
+| `DeviceIoControl(IOCTL_SERIAL_SET_DTR = 0x001B0034)` | `1` | `0` |
+| `DeviceIoControl(IOCTL_SERIAL_SET_RTS = 0x001B003C)` | `0` | `87` `ERROR_INVALID_PARAMETER` |
+
+So the working reader opens `\\.\COM<n>` with `GENERIC_READ|GENERIC_WRITE`, sets `COMMTIMEOUTS` with `ReadIntervalTimeout = MAXDWORD` and `ReadTotalTimeoutConstant = 800`, raises DTR through `DeviceIoControl(IOCTL_SERIAL_SET_DTR)`, and then loops `ReadFile`.
+
+Raising DTR on an already-booted kernel is not enough: the gadget drops everything written before the flag is set, so a reader that attaches late measures itself. A 25-second read of the live, booted kernel with DTR raised returned **0 bytes**, which is consistent with the boot log having already been discarded rather than with a silent kernel. Capturing the boot therefore requires the reader to be polling the port before the device restarts.
+
+A second operational detail: a reader killed while holding the port leaves it unusable for the next open (`CreateFile` returns `5` `ERROR_ACCESS_DENIED`) even after the owning process is gone; retrying a few seconds later succeeds. Kill readers by their `python.exe` PID, not only the shell job.
