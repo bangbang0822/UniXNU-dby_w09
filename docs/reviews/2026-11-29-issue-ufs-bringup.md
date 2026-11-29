@@ -112,7 +112,22 @@ This is the strongest explanation found so far, and it explains why the board pr
 4. The current payload selects `native-ufs-root=1` (`board.toml:474`). `findRootLayout()` reads LUN 0's live GPT, locates the partition named `userdata`, then reads its first block expecting `SHNGROOT` (`drivers/ShengUfs/RootLayout.h:92-98,141-175,182-200`). If the first block is not a valid manifest, `manifestStatus` stays nonzero. `NativeUfs::startRoot()` explicitly refuses to publish root windows when that happens and logs `NativeUfs: no valid root manifest in userdata ...` (`drivers/ShengUfs/NativeUfs.cpp:2921-2944`). XNU then has no OS/SystemOS root device, which presents as “UFS/root did not mount” even if the UFS controller can read the GPT successfully.
 5. The later recovery flashed boot, dtbo, super, vbmeta and other vendor images but did not flash a UniXNU `userdata-root.img`; the toolkit's clean step then cleared userdata. That makes it very likely the previous `SHNGROOT` manifest and its OS/SystemOS windows were erased. This is a stronger causal explanation than a newly broken UFS controller and matches the exact timing of the regression.
 
-**Confidence:** high-probability, not confirmed, because we have not read the live first userdata block after the clean restore. The source already provides a non-writing discriminator: replace the normal `native-ufs-root=1` payload argument with `native-ufs-probe=10` for one diagnostic boot. The probe reads the controller state, READ CAPACITY, live GPT, and first blocks, then prints `manifestStatus`, magic words, repeat-read status and SMMU/controller snapshots via `panic()` to the panel (`drivers/ShengUfs/NativeUfs.cpp:2717-2810`). It does not write userdata. If it reports valid `SHNGROOT` and two windows, this diagnosis is falsified and we move down to UFS adopt/SMMU or VerifiedRoot. If it reports `manifestStatus=1` with non-SHNGROOT magic, the root-image loss is confirmed.
+**Confidence:** high-probability, and it can be settled **without any flash**, because the panel already reports the stage. `NativeUfs::startRoot()` records `native_ufs_root_step` before each stage (1 before `hostBringUp`, 2 before `findRootLayout`, 3 before the manifest test; `NativeUfs.cpp:2924,2930,2938`), stores a short reason through `rootDiagnosticFailure()` (`:2025-2028`), and `package/BootProgress.c:285-290` prints both on panel row 2 whenever nothing has been published:
+
+```text
+UFS requests=... published=0 | probe=N match=N root=STEP <reason, 40 chars>
+```
+
+That single row decides between the candidate causes:
+
+| panel row 2 | meaning | consequence |
+| --- | --- | --- |
+| `root=3 root manifest rejected` | the UFS host came up and the GPT parsed; the first userdata block is not a valid manifest | clean-restore erasure **confirmed** |
+| `root=2 ...` (reason names GPT/entries/`no userdata partition`) | failure is in GPT parsing | investigate the partition table, not the root image |
+| `root=1 ...` (reason names bring-up/`LUN 0 not ready`) | the transport never became usable | UFS adopt/SMMU/clock path is the fault |
+| `probe=0 match=0`, no `root=` figure | the driver personality never matched | the fault is earlier than storage |
+
+If row 2 is unreadable, the prepared `payload-ufsprobe10.img` gives the same answer with more detail: `native-ufs-root=1` became `native-ufs-probe=10`, so the probe reads controller state, READ CAPACITY, the live GPT and the first userdata block and prints `manifestStatus` plus the magic words through `panic()` (`NativeUfs.cpp:2717-2810`), issuing no write.
 
 There is a policy conflict to resolve before remediation: this repository's README says never re-image userdata because it holds the root volume (`README.md:206-214`), while the upstream UniXNU installation guide's standard procedure is to build `userdata-root.img` and `fastboot flash userdata` (`UniXNU/docs/guide/userdata.md:92-101`). No userdata write has been performed by this investigation. Do not restore the root image there unless the owner explicitly approves that write and the repository's safety rule is reconciled.
 
