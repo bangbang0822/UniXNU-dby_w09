@@ -575,3 +575,23 @@ jobs:
             UniXNU/out/dby-w09/*/*/tree/build/verified-root-os-xnu-bundle/archive.json
             UniXNU/out/dby-w09/*/*/tree/build/verified-root-os/verification.json
             UniXNU/out/dby-w09/*/*/tree/build/verified-root-systemos/verification.json
+      # The pre-flash gate runs last, after every artifact above is uploaded, and only when the
+      # build/package steps succeeded: a red run must still hand out the images it just built so the
+      # mismatch it reports can be reviewed against the artifact that caused it. This one-off image is
+      # SHLOG-only and drops sheng-data-persist=2 on purpose (the single approved SHLOG window in
+      # porting.toml, with its recorded gate exception), while scripts/regression-baseline.json still
+      # requires that argument. That row, "对照已验收基线没有丢参数" naming sheng-data-persist=2, is the
+      # only owner-approved exception - it is not the only difference the gate may print. The three
+      # carrier hashes pinned at scripts/regression-baseline.json:66-70 were already verified different
+      # in run 46297955300's package.manifest.json (source: the unchanged base configuration), carrier
+      # hash drift is not approved, and this configuration has not been measured, so its own carrier
+      # hashes must be read from this step's output and checked separately before flashing. Any other
+      # FAIL - another input/hash, an argument marker, or ADT - stops the flash. Nothing here swallows
+      # the exit code: continue-on-error or `|| true` would turn gate failures into a silent pass, and
+      # keeping a disappeared argument or a changed carrier visible in the log is the whole reason to
+      # run the gate.
+      - name: pre-flash regression gate (SHLOG-only one-off)
+        if: success()
+        run: |
+          python3 device/scripts/check-regression.py --device device \
+            --out UniXNU/out/dby-w09/ipados-17.7.11-21H461/dby_w09

@@ -533,6 +533,8 @@ kernel_args = [
   # sheng-data-reset=1 is NOT passed by default: every successful boot of this device so far ran
   # with sheng-data-persist=2 alone, and a Data-writing argument is the last variable to add to a
   # stability measurement. Upstream keeps it for their own Data state.
+  # 2026-11-30: both Data arguments are now out for this SHLOG-only diagnostic round; see the
+  # note where they used to sit, further down this list.
   #
   # 2026-11-18: passed for ONE boot, as that round's single variable. The patched seed is foreign to
   # the persistent store, so open() returns Kept - state 7, overlay.active = false - and the disk
@@ -595,14 +597,21 @@ kernel_args = [
   # （BootProcessProbe.c:35-36），所以这条只是同一进程的第二次采样；core/ 与 upstream/ 里没有
   # 任何其它读者（2026-11-06 全树 grep 过：只有本板与 alioth 的 BootProcessProbe/BootUiTraceProbe
   # 注释提到它）。可读的日志优先于面板上重复的一行，这条次序是 owner 在 2026-11-05 就定下的。
-  "sheng-data-persist=2",
-  # 2026-11-18: kept on purpose for this round. Removing it is a second variable, not a
-  # restoration - the previous payload ran with it, so dropping it would change Data from
-  # "fresh overlay every boot" to "resume the last boot's store" in the same flash that
-  # changes the HID code. NOT one-shot either: leave it in and Data resets every boot.
-  "sheng-data-reset=1",
-  # 2026-11-18, see the note above: lets the foreign seed's overlay start over so Data is
-  # writable again. NOT one-shot - remove it before the next boot or Data resets every time.
+  # 2026-11-30 SHLOG-only 诊断配置：`sheng-data-persist=2`（约 8 GiB UFS Data store）与
+  # `sheng-data-reset=1`（Data overlay reset）都已从这里移除，本轮不得加回。owner 这次只批准
+  # 一次 288 MiB 的窗口写：sheng-log=1 的 32 MiB log + 256 MiB export 保留窗（见上面 sheng-log=1），
+  # 这是本次唯一被授权的 userdata 写；sheng-log-replay=1 只读。不做 full userdata
+  # flash/erase/repartition，也不改 ICL：dby-battery=2 保留（PMIC 写，不是 userdata，
+  # 上面的 dby-battery=2 注释已记 owner approval）。
+  # Gate 例外：scripts/regression-baseline.json:55 仍列 `sheng-data-persist=2`，所以用本配置构建的
+  # payload 跑 check-regression.py 预期报这条缺参 FAIL（sheng-data-reset=1 不在 baseline）——这是
+  # owner 批准的唯一例外，不是「只差这一条」。baseline:66-70 的三个 carrier hash（trust_cache /
+  # gpu_addon / data_ramdisk）在 run 46297955300 的 package.manifest.json 里已核验与 baseline 不同，
+  # 而该 run 的源码就是未改过的 base config；carrier hash 变化没有获批准，本配置这一轮的实际 hash
+  # 尚未实测，必须在刷机前用那一次 one-off run 自己的真实 gate 输出逐项复核。除这条 persist 缺参外的任何
+  # input/hash/marker/ADT FAIL 一律不获豁免、必须停刷。不得改 baseline / gate / CRITICAL_ARGS、
+  # 不得改 gate 的命令或退出语义，预期的那条 FAIL 必须留在日志里，也不得补 PASS。该 payload 尚未
+  # 构建，gate 未跑。
   "sheng-disable-watchdogd=1",
   # dropped 2026-11-10 to fit the 1000-byte cap: sheng-disable-jobs
   # UCHE_GMEM_RANGE_MIN/MAX read 0:0 on this unit (evidence/edl-log-s125) while the UCHE raises UCHE_OOB_ACCESS (bit 24
