@@ -96,31 +96,45 @@ An earlier attempt tonight changed `CONFIG_XNU_OWNER_DATA_VOLUME_UUID` in `confi
 | Kernel compression (`gzip` vs raw) | not a blocker | the raw-BootShim image boots; a gzip candidate was built but never needed |
 | Data seed UUID mismatch | **ruled out** | §5.1 |
 | Storage driver missing from the kernel | **ruled out** | §5 symbol scan |
-| Full stock firmware restore incomplete | ruled out | 43 stock images written, every write `OKAY`, then stock HarmonyOS booted; the owner also re-ran the official toolkit afterwards (43 partitions, 0 failures) |
+| Userdata root image missing after clean restore | **leading explanation for the new regression; live block not yet read** | the owner-run toolkit used `clean, keep_unlock` and logged `清除数据成功` (`20261129.log:13,125-129`). The prior working state required a SHNGROOT image on userdata; the standard package artifact has no `userdata-root.img`. |
+
+## 6.1 Root-cause update: clean restore likely erased the UniXNU root image
+
+This is the strongest explanation found so far, and it explains why the board previously reached user space but stopped doing so after the official clean restore.
+
+1. There is concrete earlier hardware evidence of a successful root path: `porting.toml:314` records UFS requests, `verified4K=356076`, `failures=0`, `published=2`, `root=1`, then `/sbin/launchd` accepted. The board status records OS/SystemOS and Data mounted and launchd reached (`README.md:220-231`).
+2. Later, the owner-run MatePad toolkit selected `基础刷机 (模式: clean, keep_unlock)` (`MatePad11Toolkit_v3.3.4/logs/20261129.log:13`), reported `清除数据成功` (`:125-126`), and 43 partitions success / 0 failed (`:127-129`). This was the intervening state-changing operation.
+3. UniXNU does not put the OS and SystemOS root windows in `boot` or `preload`. The core build guide says the separate userdata image holds the unchanged OS/SystemOS disk images behind a `SHNGROOT` manifest and outputs `userdata-root.img` (`UniXNU/docs/building.md:312-316`). The core guide defines the manifest at offset zero and the OS window from offset `0x100000` (`UniXNU/docs/guide/userdata.md:105-124`). The successful run artifact on this machine contains boot/payload images but no `userdata-root.img`; searches of the artifact, device repository and core checkout found no such image.
+4. The current payload selects `native-ufs-root=1` (`board.toml:474`). `findRootLayout()` reads LUN 0's live GPT, locates the partition named `userdata`, then reads its first block expecting `SHNGROOT` (`drivers/ShengUfs/RootLayout.h:92-98,141-175,182-200`). If the first block is not a valid manifest, `manifestStatus` stays nonzero. `NativeUfs::startRoot()` explicitly refuses to publish root windows when that happens and logs `NativeUfs: no valid root manifest in userdata ...` (`drivers/ShengUfs/NativeUfs.cpp:2921-2944`). XNU then has no OS/SystemOS root device, which presents as “UFS/root did not mount” even if the UFS controller can read the GPT successfully.
+5. The later recovery flashed boot, dtbo, super, vbmeta and other vendor images but did not flash a UniXNU `userdata-root.img`; the toolkit's clean step then cleared userdata. That makes it very likely the previous `SHNGROOT` manifest and its OS/SystemOS windows were erased. This is a stronger causal explanation than a newly broken UFS controller and matches the exact timing of the regression.
+
+**Confidence:** high-probability, not confirmed, because we have not read the live first userdata block after the clean restore. The source already provides a non-writing discriminator: replace the normal `native-ufs-root=1` payload argument with `native-ufs-probe=10` for one diagnostic boot. The probe reads the controller state, READ CAPACITY, live GPT, and first blocks, then prints `manifestStatus`, magic words, repeat-read status and SMMU/controller snapshots via `panic()` to the panel (`drivers/ShengUfs/NativeUfs.cpp:2717-2810`). It does not write userdata. If it reports valid `SHNGROOT` and two windows, this diagnosis is falsified and we move down to UFS adopt/SMMU or VerifiedRoot. If it reports `manifestStatus=1` with non-SHNGROOT magic, the root-image loss is confirmed.
+
+There is a policy conflict to resolve before remediation: this repository's README says never re-image userdata because it holds the root volume (`README.md:206-214`), while the upstream UniXNU installation guide's standard procedure is to build `userdata-root.img` and `fastboot flash userdata` (`UniXNU/docs/guide/userdata.md:92-101`). No userdata write has been performed by this investigation. Do not restore the root image there unless the owner explicitly approves that write and the repository's safety rule is reconciled.
+
+This finding supersedes the old §6 table row saying “Full stock firmware restore incomplete — ruled out.” A clean restore can correctly restore all vendor images and still erase the separate UniXNU SHNGROOT root image.
 
 ---
 
-## 7. Remaining hypotheses (ranked) with the check each one needs
+## 7. Remaining hypotheses after the clean-restore regression
 
-**H1 — the UFS controller is not in a state the driver can adopt.** ShengUfs does not cold-initialise the controller; it adopts the firmware's link state (`docs/porting/ufs.md:72-78`), and the project's own controller code path is `NativeUfs.cpp`. Tonight's chain is unusual: the tablet was fully restored to Huawei firmware, then ABL was asked to boot a *UEFI* image instead of a Linux kernel, so whatever link/clock state ABL leaves behind may not match what the driver expects. Check: read HCS/HCE, then `DME_GET` for `PA_TxGear`, `PA_RxGear`, `PA_HSSeries`, `PA_PWRMode` (`ufs.md:106-108`), and the GCC branch gates (`GccUfs.h`, `ufs.md:82-83`).
+**H1 — `userdata` no longer begins with a valid SHNGROOT v1 manifest (leading; unconfirmed by live read).** Verify with the read-only `native-ufs-probe=10` path above. Do not begin with controller cold-init.
 
-**H2 — SMMU / stage-1 window.** The driver that takes over the apps SMMU owns any stage-1 window another device needs, and bypass is bounded by supported address widths (`ufs.md:84-85`, `:109-112`). This board passes `native-ufs-stream=0xe0` and `native-ufs-stream2=0x4e0`; a stream-id mismatch would fail before any command completes. Check: the two stream values against the board's device tree / vendor data, and whether the display or Wi-Fi window is being claimed at the same time.
+**H2 — the live GPT/root-window geometry changed.** The old backup record says `[userdata] first_lba = 0x29B600`, `last_lba = 0x1D455FF`, `lba_bytes = 4096` (`board.toml:63-66`), but `NativeUfs` parses the live GPT dynamically (`RootLayout.h:92-98,113-175`). Compare the read-only probe's live GPT and the root image manifest's bounds; do not change the GPT.
 
-**H3 — root window geometry after the stock restore.** The port reads two windows from the backup GPT: `[userdata] first_lba = 0x29B600`, `last_lba = 0x1D455FF`, `lba_bytes = 4096` (`board.toml`). The full stock restore rewrote the partition table (Huawei's `version.img` carries it), so the recorded LBA range may no longer bound the current `userdata`. Check: dump the live GPT and compare `first_lba`/`last_lba` with those recorded values; `ufs.md:86-89` treats capacity, GPT and root-window bounds as separate checks.
+**H3 — UFS transport/adopt or SMMU failure (still possible, but only after H1/H2).** If the probe can read GPT and the first userdata block and sees a valid manifest, follow `docs/porting/ufs.md:64-78,143-153`: record HCS/HCE, DME link attributes, GCC gates, stream IDs, and first UTP completion.
 
-**H4 — a panic elsewhere in early kernel start.** `panic_screen = true` keeps a panic on the panel, and `panic_on_crash_disabled=1` is set. A panic in VerifiedRoot, AppleKeyStoreState (`sheng-aks=1`) or the key-store probe would stop the boot before storage and look exactly like "storage never came up". Check: the panel text.
-
-**H5 — Data mount fails for a reason other than the volume UUID** (for example the packed-seed format or the `RamBlock` store contract). Check: the `[battery]`/mount rows in the boot log once the window can be read.
+**H4 — a failure after root publication.** Only if the read-only probe shows a valid SHNGROOT manifest and two windows, inspect the panel for VerifiedRoot, AppleKeyStoreState (`sheng-aks=1`), RamBlock/Data mount errors, or another early panic. The seed UUID itself matches the kernel and seed metadata; do not re-open that withdrawn hypothesis without new evidence.
 
 ---
 
 ## 8. What the reviewer's help is wanted for
 
-1. Given that ShengUfs **adopts** firmware state, is booting UEFI (rather than a Linux kernel) from ABL expected to leave the UFS link/clock state in a shape the driver cannot adopt, and what is the minimal way to detect it from a payload-only environment with no working console and no EDL dump?
-2. Which single kernel argument or config toggle can be flipped to make the kernel print earlier / more, given that `serial=3`, `-v`, `debug=0x14e` and `-enable_kprintf_spam` are already set but the CDC console produces nothing from this host?
-3. Is there a documented way on SM8250 to have ABL cold-initialise UFS so the driver's "adopt" path is valid, e.g. a boot-image property or an ABL fastboot command, without flashing a Linux kernel?
-4. Is the `Invalid status field 40` + `SAHARA_RESET` pair from `QSaharaServer` a known symptom of a loader/firehose mismatch, and is there a preferred loader id or sequence for a Huawei SM8250 unit that would let us read a raw LBA range?
-5. Any concrete reason to distrust the recorded `[userdata]` LBA window after a full vendor restore?
+1. Given the toolkit's `clean` mode explicitly cleared userdata and `startRoot()` requires a SHNGROOT manifest at its first block, is the likely failure sequence correct: clean restore removes the old manifest/root windows; UFS can still read GPT and the first block; `manifestStatus != 0` prevents OS/SystemOS publication; XNU then waits for a root device?
+2. Does the existing read-only `native-ufs-probe=10` branch (`NativeUfs.cpp:2717-2810`) provide enough on-screen data to confirm or falsify that explanation without writing userdata?
+3. The repository README says never re-image userdata, while upstream's standard installation guide instructs flashing a generated `userdata-root.img`; what is the safe, board-policy-compliant way to restore the SHNGROOT OS/SystemOS windows after an approved clean wipe?
+4. Only if the live first block has valid SHNGROOT magic and the manifest is valid: which HCS/HCE/DME/GCC/SMMU values best discriminate ShengUfs adopt failure from a stream/window mismatch on SM8250?
+5. Is there a reliable EDL/firehose read-only sequence for this Huawei SM8250 unit? The toolkit's 4.2 loader transferred but returned Sahara status 40/reset; custom `<read>` wrote 53 bytes and received 0 bytes.
 
 ---
 
