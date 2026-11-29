@@ -63,7 +63,7 @@
 | --- | --- | --- |
 | **A：端口检测不在 PMIC** | `kona/DBY/common/huawei_charger.dtsi:147` 设 `usb-thd-bc-12` → `smblib_apsd_enable()` 清 `BC1P2_SRC_DETECT_BIT`；适配器类型从 **FSA9685** 来（`qpnp-smb5.c:3390-3414`）。本镜像**不驱动 FSA9685**，所以没有任何东西告诉 PMIC"这是 DCP"，ICL 停在 SDP 500 | `DbyBattery.cpp:287-291` |
 | **B：硬抬已验证失败** | 自由梯子 arm 到 2300 mA 时 IBAT 由 +548 变 **−861 mA**（输入塌陷，VCL 把电流压到 0，电池倒贴系统负载） | `DbyBattery.cpp:764-768`（2026-11-06 实测） |
-| **C：同机的另一个 Linux 移植** | 同一台 DBY-W09 的 Linux 移植把快充列为**未实现**，缺的正是 **SCP 直充框架 + FSA9685 + RT9759** 驱动；它的普通充电可用，并**定时喂 SMB5 看门狗** | `research/dby/cowave/docs__status.md:39-43`、`:78-81` |
+| **C：同机的另一个 Linux 移植** | 同一台 DBY-W09 的 Linux 移植把快充列为**未实现**，缺的正是 **SCP 直充框架 + FSA9685 + RT9759** 驱动；它的普通充电可用，并**定时喂 SMB5 看门狗** | 历史转录/报告（源快照未包含在当前仓库；2026-11-30 的 GitHub `web_fetch` 传输失败、未直接核验）；此处保留作者报告，**不是本机实测** |
 
 **推论**：本板要越过 500 mA，必须**先把端口类型读出来**（FSA9685，I2C 只读），
 再按读到的类型 arm ICL（这是允许的写）。这仍在本轮写集合内（只写 ICL），

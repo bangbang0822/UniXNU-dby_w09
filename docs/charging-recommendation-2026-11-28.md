@@ -17,9 +17,9 @@
 
 | 维度 | 本仓规格 | 本板 UniXNU 代码 | 同机 Linux `dby-chg` |
 | --- | --- | --- | --- |
-| PD 决策 | 标准 PD 固定 PDO，输入 ≤ 22.5 W（`docs/charging-usb-pd-spec-2026-11-26.md:5`、`:12`） | 无 PD 状态机；`DbyBattery` 只有 APSD/AICL/ICL 与 Type-C sink 字节 | 固定 PD 9 V 已在一台设备验证（`docs/status.md:77`） |
+| PD 决策 | 标准 PD 固定 PDO，输入 ≤ 22.5 W（`docs/charging-usb-pd-spec-2026-11-26.md:5`、`:12`） | 无 PD 状态机；`DbyBattery` 只有 APSD/AICL/ICL 与 Type-C sink 字节 | 同机 Linux 状态文档转录报告固定 PD 9 V（[pin 3d82fb7d](https://github.com/youzjuzi/dby-w09-linux/blob/3d82fb7de89986520b5c0ce21aea88044b682a23/docs/status.md)；本轮源不可直取，非本板 UniXNU 实测） |
 | 功率上限 | 未证 sink 表前 13.5 W（`:62`） | 阶梯最高 2.3 A @ 5 V DCP（`package/DbyBattery.cpp:326`） | `pd9v_max_ma` 默认 2500 mA，范围 1500–3000（`dby-chg-core.h:129`–`131`） |
-| 端口类型来源 | 本板 APSD 被 `usb-thd-bc-12` 关掉 BC1.2，类型来自 FSA9685（`docs/charging-spec-2026-11-24.md:64`） | 未驱动 FSA9685；只有 APSD result 字节 | Type-C/PD PHY 归 `qcom_pmic_tcpm`，充电器经 supplier `USB_TYPE` 分类（`dby-chg.c:299`、`:313`） |
+| 端口类型来源 | 本板 APSD 被 `usb-thd-bc-12` 关掉 BC1.2，类型来自 FSA9685（`docs/charging-spec-2026-11-24.md:64`） | 未驱动 FSA9685；只有 APSD result 字节 | 同机 Linux 文档称 Type-C/PD PHY 归 `qcom_pmic_tcpm`，充电器经 supplier `USB_TYPE` 分类（`dby-chg.c:299`、`:313`）——这是该文档的转录，不是 UniXNU 的 owner 结论 |
 | 9 V 合法路径 | 未实现；禁止直接写 HVDCP 档（`docs/charging-spec-2026-11-24.md:397`） | 无 | `1344=02` + `1342=01` + `1366=01` + `1370` 目标和（README Fixed PD 表） |
 | 回退 | 契约丢失/超时/过热回 5 V 或固件自动（`docs/charging-usb-pd-spec-2026-11-26.md:42`） | ICL 饥饿回退到 SDP 500（`docs/charging-spec-2026-11-24.md:319`–`324`） | 关闭序列 `1344=00`→`1342=00`→`1366=02`→`1370=1E`（README） |
 | 低电量 | 未定义 | 无 | <3.5 V 时 9 V 限 1 A，≥3.6 V 释放（`dby-chg-core.h:139`–`141`） |
@@ -34,7 +34,7 @@
 
 ## 二、差距与风险
 
-1. **PD owner 未定**：attach → PD PHY（PM8150B `0x17`）→ policy → SMB5 ICL 的链路没有任何一段在 UniXNU 里被证明；现有 Type-C 状态字节（`0x06`）只够判断 sink 状态，不够读合约。
+1. **PD owner 未定**：attach → PD PHY → policy → SMB5 ICL 的链路没有任何一段在 UniXNU 里被证明；现有 Type-C 状态字节（`0x06`）只够判断 sink 状态，不够读合约。旧路线文档把 PM8150B peripheral `0x17` 称为 PD PHY，**本仓没有 primary-source 证据**（没有本机 vendor DTS、header 或 driver 给出该映射），该说法撤回为 unknown；`qcom_pmic_tcpm` 同样只是同机 Linux 文档的转录，不能当作 UniXNU 的 owner。
 2. **sink capability 未证**：stock 表 5 V/2 A、9 V/1.5 A 来自公开板级记录；如果运行时 sink 表就是它，最高 13.5 W。请求 22.5 W 需要先证明存在 9 V/2.5 A 或 10 V/2.25 A 的有效 sink PDO。
 3. **端口类型缺第二个来源**：PMIC 拿不到 BC1.2 类型，FSA9685 未驱动；只靠 APSD result 会把 DCP 当 PD，或把 PD 源当 unknown（`docs/charging-baseline-2026-11-26.md:51`）。
 4. **Linux 写集合不可移植**：`0x1344/0x1342/0x1366/0x1370` 的写序列是 Linux 驱动自证的回退与门槛，不是通用契约；UniXNU 照抄会把「驱动自证」当成「硬件保证」。
@@ -109,5 +109,5 @@
   - `drivers/dby-chg/dby-chg-core.h` 常量 `:123`–`147`（ICL/allow/override/options、9 V 默认 2500、热降 250、floor 1500、低电 3.5/3.6 V、1 A）
   - `drivers/dby-chg/dby-chg.c:299`、`:313`（supplier `USB_TYPE` 与 PD 分类）、`:338`（目标钳制）、`:639`（低电守护）
   - `drivers/dby-chg/README.md` 的 `Hardware ownership`、`Fixed PD`、`Fixed PD power ceiling and thermal derating`、`PD transition and low battery guard` 小节
-  - `docs/status.md:77`（固定 PD 9 V 与 22.5 W 上限、长期风险未知）
+  - 同机 Linux status 文档转录（pin `3d82fb7d`，本轮 GitHub 源不可直取，未独立核验）：[status.md](https://github.com/youzjuzi/dby-w09-linux/blob/3d82fb7de89986520b5c0ce21aea88044b682a23/docs/status.md)（报告固定 PD 9 V 与 22.5 W 上限；长期风险未知）
 - 公开板级记录：`youzjuzi/dby-w09-kernel@fc1fc8d` 的 `dts/provenance.md`（stock sink PDO 5 V/2 A、9 V/1.5 A）

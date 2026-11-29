@@ -34,7 +34,9 @@ limit before changing the current policy.
 
 ### P0. Identify the PD owner and limits
 
-Inspect this tablet's stock DT/DTBO and official firmware for the Type-C/PD PHY, TCPM, IRQ, charger manager, sink PDO table and thermal policy. Compare the public DTS record's 5 V/2 A and 9 V/1.5 A sink PDOs with the running stock policy and Linux port's 9 V behavior. Do not infer a 22.5 W contract from the 10 V/2.25 A nameplate. Gate: one source-backed owner diagram from attach through Request/Accept/PS_RDY to SMB5 ICL, with a verified safe fallback.
+Before assigning a function to any PMIC peripheral, build the neutral `usid2map` census: it reports only selected numeric USID-2 peripheral/APID/write-owner pairs from the existing mapping arrays. It does not identify a PD PHY, owner, sink PDO or contract, and it does not justify labeling peripheral `0x17` as PD. A device capture requires a reviewed build and owner approval; because the board default is `dby-battery=2` (the ICL-write tier), a no-write capture must use a separately approved `dby-battery=1` payload.
+
+Inspect this tablet's stock DT/DTBO and official firmware for the Type-C/PD PHY, TCPM, IRQ, charger manager, sink PDO table and thermal policy. Compare the public DTS record's 5 V/2 A and 9 V/1.5 A sink PDOs with the running stock policy and Linux port's 9 V report, treating both as external records until directly verified for this image. Do not infer a 22.5 W contract from the 10 V/2.25 A nameplate. Gate: a source-backed owner diagram and a verified safe fallback before any control change.
 
 ### P1. Add read-only contract telemetry
 

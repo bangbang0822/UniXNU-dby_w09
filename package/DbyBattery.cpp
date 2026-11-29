@@ -1669,6 +1669,19 @@ class DbyBattery : public IOPMPowerSource {
               apid[kPpidPdet & 0xffu], apid[kPpidFgInfo & 0xffu],
               static_cast<unsigned>(writeEe[kPpidUsb & 0xffu]), apid[kPpidMisc & 0xffu],
               static_cast<unsigned>(writeEe[kPpidMisc & 0xffu]));
+        // This is only the selected numeric USID-2 PPID peripheral -> APID / write-EE map already
+        // collected above. It assigns no function to an unrecognized peripheral and does not include
+        // duplicate APID entries that the selection rule discarded.
+        kprintf("DbyBattery: usid2map=");
+        bool firstMap = true;
+        for (unsigned periph = 0; periph < kApidTable; ++periph) {
+            if (apid[periph] < 0) continue;
+            kprintf("%s0x%02x:%d/ee=0x%02x", firstMap ? "" : ",", periph, apid[periph],
+                  writeEe[periph]);
+            firstMap = false;
+        }
+        if (firstMap) kprintf("none");
+        kprintf("\n");
         if (usid2 == 0) {
             kprintf("DbyBattery: no APID for USID 2: the battery PMIC is invisible to this EE\n");
             return false;
