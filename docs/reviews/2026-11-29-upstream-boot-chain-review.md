@@ -138,3 +138,9 @@ The full stock restore therefore did not resolve the owner's visible symptom. Th
 The bundled MatePad 11 Toolkit log at `C:\Users\BangBang\Downloads\MatePad11Toolkit_v3.3.4\logs\20261128.log` records an earlier official-tool restore. It reports `成功: 43 个分区`, `失败: 0 个分区`, then `清除数据成功` and a reboot. The log therefore confirms that the official toolkit already performed a full image restore and data clear before the later controlled checks.
 
 Repeating the same manual full package flash is not a new diagnostic variable. The unresolved symptom occurs after both the official toolkit restore and the later image-level restore. Current read-only state is `product: kona`, `Verity mode: false`, unlocked and critical-unlocked, with the device in fastboot after the owner manually entered it.
+
+## Owner-run official restore observed live
+
+The owner ran the MatePad 11 Toolkit manually while the host monitored its new log `C:\Users\BangBang\Downloads\MatePad11Toolkit_v3.3.4\logs\20261129.log`. The tool selected `C:\Users\BangBang\Downloads\dbyw09_harmonyos2\images`, used `基础刷机 (模式: clean, keep_unlock)`, and reported all 43 partitions successful with zero failures. It cleared data, rebooted, and then reported the device disconnected during post-reboot detection. The log records no partition write error.
+
+After the reboot, host monitoring for approximately 60 seconds saw Huawei USB `VID_12D1&PID_10DB` continuously and no fastboot enumeration. This is the cleanest available host-side result after the owner-run official restore. The screen symptom still requires owner observation because adb authorization is unavailable.
