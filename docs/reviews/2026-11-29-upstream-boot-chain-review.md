@@ -102,3 +102,11 @@ python3 build_uefi.py -d dby_w09 -r DEBUG -c
 The build log ended with `PROGRESS - Success`, return code `0x00000000`, and elapsed time 25 seconds. Candidate: `C:\Users\BangBang\Desktop\UniXNU-dby_w09-build-handoff-46217000438\uefi\Mu-dby_w09-gzip-debug.img`, 1,191,936 B, SHA-256 `3ee0d3bf7d51e1d84e2a396807096bb89cc03594034dd7bf393b1e6039511588`. Its header remains v2/4096-byte pages with a 1,176,258-byte gzip kernel (`1f8b`), 5-byte ramdisk, and 359-byte DTB. The temporary config was restored to `kernel_compression = "none"` after the build.
 
 This establishes a reviewable candidate for the ABL compression hypothesis; it is not a device pass and has not been flashed.
+
+## Stock package scope and recovery boundary
+
+The HarmonyOS package contains more than the boot chain. Its included text file `dbyw09_harmonyos2/说明.txt` says to extract the package and use the toolkit's one-click flash for all files in `images`. The package includes `super.img` (7,692,353,536 B), `version.img` (603,979,776 B), firmware images, recovery images, and the AVB images listed above.
+
+The controlled recovery performed here wrote stock `boot`, `dtbo`, `preload`, and all eight available `vbmeta*` partitions. It did not write `super`, `version`, modem/firmware, recovery, or any userdata partition. Because the owner reports visible rebooting after the partial restore, the remaining stock-baseline hypothesis is an incomplete package restore, but there is no host-side evidence yet that the current `super` or firmware partitions are mismatched.
+
+A full package restore is therefore a separate high-impact operation. It must be approved before execution, and it must exclude `userdata` even though the package itself has no userdata image in its `images` listing.
