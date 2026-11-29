@@ -132,3 +132,9 @@ The full restore establishes the stock HarmonyOS 2.0 DBY-W09 baseline. The next 
 After the full stock restore and reboot, the owner still reported repeated visible reboots. Host-side monitoring for approximately 60 seconds consistently saw Huawei USB `VID_12D1&PID_10DB`, with no fastboot device and no USB disappearance. `adb devices -l` remained empty because adb authorization was unavailable.
 
 The full stock restore therefore did not resolve the owner's visible symptom. The host evidence does not show a bootloader return or a USB-level whole-device reboot during the monitoring window. A device-side screen observation or boot log is required before selecting another flash variable.
+
+## Official toolkit cross-check
+
+The bundled MatePad 11 Toolkit log at `C:\Users\BangBang\Downloads\MatePad11Toolkit_v3.3.4\logs\20261128.log` records an earlier official-tool restore. It reports `成功: 43 个分区`, `失败: 0 个分区`, then `清除数据成功` and a reboot. The log therefore confirms that the official toolkit already performed a full image restore and data clear before the later controlled checks.
+
+Repeating the same manual full package flash is not a new diagnostic variable. The unresolved symptom occurs after both the official toolkit restore and the later image-level restore. Current read-only state is `product: kona`, `Verity mode: false`, unlocked and critical-unlocked, with the device in fastboot after the owner manually entered it.
