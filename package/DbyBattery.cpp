@@ -218,6 +218,22 @@ constexpr uint32_t kPpidMisc = (kPmicUsid << 8) | 0x16u;      // 0x216 MISC (AIC
 constexpr uint32_t kPpidTypec = (kPmicUsid << 8) | 0x15u;     // 0x215 TYPEC (read only)
 constexpr uint8_t kAdTypecSnkStatus = 0x06u;
 constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h:354
+// The PD PHY. This unit's vendor DTBO carries it as its own node rather than as the second reg of
+// typec@1500: `qcom,usb-pdphy@1700 { compatible = "qcom,qpnp-pdphy"; reg = <0x1700 0x100>; }` with
+// its eight interrupts on peripheral 0x17 offsets 0x00..0x07, and the census below shows that
+// peripheral mapped and owned by this EE. The downstream driver (drivers/usb/pd/qpnp-pdphy.c) and
+// the upstream one (qcom_pmic_typec_pdphy.c) use the same offsets from that base, so the numbers
+// are not a guess; what is still unproven is that this unit's firmware drove the block at all.
+//
+// Only three bytes are read, and the choice is deliberate. 0x40 MSG_CONFIG is the byte the
+// upstream driver reads and rewrites (spec revision in bits 1:0, power role bit 2, data role
+// bit 3), so a read is known harmless. 0x44 TX_CONTROL is read back by the upstream driver as a
+// delay. 0x46 EN_CONTROL tells whether anything enabled the block. 0x48/0x4A only mean something
+// inside the message interrupts, 0x4B RX_ACKNOWLEDGE is the token the driver clears by writing 0
+// and this file has no proof a read leaves that token alone, and 0x60/0x62/0x80 are the FIFO
+// window whose reads can move a pointer. None of those are touched.
+constexpr uint32_t kPpidPdphy = (kPmicUsid << 8) | 0x17u;    // 0x217 PD PHY (read only)
+constexpr uint8_t kAdPdMsgConfig = 0x40u, kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
 
 // Register addresses inside those blocks, each the vendor macro with its block base folded in.
 // MSOC and its copy: fg-util.c:859-910, where the vendor refuses a disagreeing pair. VBAT and VBAT_CP:
@@ -1694,6 +1710,25 @@ class DbyBattery : public IOPMPowerSource {
         if (!obs) {
             kprintf("DbyBattery: observer window did not map, no transaction can be issued\n");
             return false;
+        }
+        // One read-only probe of this unit's PD PHY node (`qcom,usb-pdphy@1700`, peripheral 0x17).
+        // It runs once, here, because the observer engine is mapped by now and the sample loop must
+        // not grow a transaction per cycle. A byte that does not answer prints -1 and its reason,
+        // never 0: an unanswered register is unknown, and this file has no basis to pretend
+        // otherwise. The three bytes are the ones whose reads are known harmless; see the note at
+        // the constants for why RX_STATUS, RX_ACKNOWLEDGE and the FIFO window are excluded.
+        {
+            Sample probe = {};
+            static const uint8_t kPdRegs[3] = {kAdPdMsgConfig, kAdPdTxControl, kAdPdEnControl};
+            static const char *const kPdNames[3] = {"msgcfg", "txctl", "enctl"};
+            kprintf("DbyBattery: pdphy apid=%d", apid[kPpidPdphy & 0xffu]);
+            for (unsigned i = 0; i < 3; ++i) {
+                uint8_t v = 0;
+                const int why = static_cast<int>(readByte(kPpidPdphy, kPdRegs[i], &v, probe));
+                if (why == static_cast<int>(kWhyOk)) kprintf(" %s=0x%02x", kPdNames[i], v);
+                else kprintf(" %s=-1(why=%d)", kPdNames[i], why);
+            }
+            kprintf("\n");
         }
         return true;
     }

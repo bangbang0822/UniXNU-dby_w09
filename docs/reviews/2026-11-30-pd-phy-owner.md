@@ -1,0 +1,302 @@
+# PD PHY ownership on DBY-W09: what peripheral 0x17 is, 2026-11-30
+
+Written against commit `38fcdfd` (`docs(repo): record workflow area ownership`). This document records
+two independent subjects that were measured in the same session and must not be mixed: the identity of
+the PM8150B PD PHY block that `DbyBattery` has so far declined to name, and the fact that the pre-flash
+regression baseline no longer describes the tree. It changes no code, no baseline and no boot argument.
+
+## Summary
+
+- The SPMI census printed by `DbyBattery` on this tablet maps USID-2 peripheral `0x17` to APID 37 with
+  write-EE `0x00`, i.e. the block exists on this PMIC and this execution environment is allowed to
+  address it. It sits directly next to `0x15` (the Type-C block the driver already reads) and `0x16`
+  (MISC). Device capture, 2026-11-30.
+- Two sources name `0x17` as the PD PHY, and neither is a guess: the tablet's own vendor overlays
+  declare `qcom,usb-pdphy@1700 { compatible = "qcom,qpnp-pdphy"; reg = <0x1700 0x100>; }` with the eight
+  upstream PD-PHY interrupt names, and Qualcomm's upstream `pm8150b.dtsi` gives the pm8150b Type-C node
+  `reg = <0x1500>, <0x1700>`.
+- The two bindings are **structurally different**: on this tablet the Type-C node `qcom,typec@1500` has a
+  single `reg = <0x1500 0x100>` and the PD PHY is a separate node using the older Qualcomm ABI
+  `qcom,qpnp-pdphy`, whereas mainline puts both windows on one `qcom,pmic-typec` node
+  (`reg = <0x1500>, <0x1700>`) driven by `qcom_pmic_typec.c`. That difference is why the register offsets
+  could not simply be borrowed — so the vendor driver was located: `drivers/usb/pd/qpnp-pdphy.c` defines the
+  same twelve offsets from `0x1700` as mainline does, one for one. What differs is where the base comes from
+  and which driver engine owns it, not the register window.
+- The vendor node also carries the tablet's default sink capability table,
+  `qcom,default-sink-caps = <0x1388 0x7d0 0x2328 0x5dc>`: 5000 mV / 2000 mA and 9000 mV / 1500 mA. That
+  is a declaration, not a runtime contract — no Source_Capabilities, RDO, Accept or PS_RDY has been
+  observed on this device.
+- What is measured on the device is the block's *existence and this EE's write permission*, not its
+  behaviour: not one register at `0x1700` has been read on this board, and no PD policy exists. The plan
+  gains an owner; it does not gain a contract.
+- The 7 pre-flash gate FAILs of run `46312249201` are explained one by one below. None of them is an
+  artifact regression; the baseline files date from the 2026-11-08/09 accepted boot. No baseline was
+  re-recorded, because re-recording needs a boot that reaches the desktop.
+
+## What was measured on the device
+
+Capture: `C:\Users\BangBang\Desktop\dby-w09-tools\boot-com3-060153.log`, 3,967,517 B, 66,584 lines,
+COM3 at 115200 with DTR and RTS asserted, opened by the banner `QCOM XNU USB CDC ACM v1`. The file lives
+outside the repository; every row quoted here is copied verbatim from it.
+
+Payload identity: `payload.img` 218,103,808 B, sha256
+`dee18f759c7ba0a2213180bb6ace1fa1d145225dc16bd259aff2feaaa24a52f0` (recomputed and cross-checked against
+`payload.json` in `C:\Users\BangBang\Desktop\dby-w09-tools\wsl-payload-verify.log:18-19`), kernel
+`bf04fa9c0da1c4e2fe5dfd73196ac8f06d9ccac0541903079a3ed1142305145a`, 54 kernel arguments. The image booted
+on hardware and reached the iPadOS desktop.
+
+The three rows the identity argument rests on (`boot-com3-060153.log:180`, `:181`, `:285`):
+
+```
+DbyBattery: arb=50010000 slots=512 usid2=67 ee0-owned=28 irq-owner=63 fg[wee=0 iq=1] chgr=30 dcdc=31 usb=33 pdet=32 info=48 usbwe=0 misc=36 miscwe=0
+DbyBattery: usid2map=0x01:206/ee=0x04,...,0x15:35/ee=0x00,0x16:36/ee=0x00,0x17:37/ee=0x00,0x18:38/ee=0x00,...
+DbyBattery: published soc=100 mv=4344 ma=22 plug=1 on=1 en=0 sus=0 st=7
+```
+
+Read narrowly, those rows say: the arbiter window at `0x50010000` holds 512 slots, 67 of them belong to
+USID 2, 28 are owned by this EE, and the selected peripheral map contains `0x15:35`, `0x16:36`,
+`0x17:37` — three consecutive SPMI peripherals with consecutive APIDs, all with write-EE `0x00`.
+
+Why `0x17` and the register base `0x1700` are the same address, stated as arithmetic rather than as
+belief: `package/DbyBattery.cpp:204` fixes `kPmicUsid = 2`, and the file's PPID constants are
+`(kPmicUsid << 8) | peripheral` — `:213 kPpidMisc = 0x216`, `:218 kPpidTypec = 0x215`. The low byte is
+the SPMI peripheral and the high byte is the USID, so peripheral `0x17` is addressed as `0x1700` and the
+census line and the device-tree node are talking about the same block without an extra hypothesis. At
+`38fcdfd` the file defines no constant for `0x17` and issues no transaction against it.
+
+Boundary on this capture, because it is easy to over-read: the census is a table walk over the arbiter's
+own window and issues no SPMI transaction (`package/DbyBattery.cpp:1716` says so and `:1660-1675` is the
+walk), but the boot itself ran the write tier — `DbyBattery: tier=2 writes=1` at `:182`. So this capture
+is evidence that the census is read-only; it is not evidence that the PMIC was never written during that
+boot, and a future PD probe should run at `dby-battery=1`.
+
+The same capture also settles two statements that were carried as open:
+
+- The CDC console was still carrying kernel rows long after userspace started: the file continues to
+  `[ 1238.500987]: DbyBattery: #630 ...` (`:1541`) and ends on storage retries. That contradicts the
+  2026-11-30 handoff's "the gadget is a boot-phase-only channel" (§6.1 of
+  `docs/reviews/2026-11-30-handoff.md`), which was written from an earlier boot. Recorded as measured,
+  not generalised: whether it survives to the desktop again is a per-boot observation.
+- Userspace stops early on purpose. `launchd` started — the capture carries
+  `com.apple.xpc.launchd|... boot-args = ...` at `:1771`, whose line holds `dby-battery=2`,
+  `sheng-log=1`, `sheng-log-replay=1` and no `sheng-data-persist=` or `sheng-data-reset=` — and then the
+  Data volume refuses writes: `disk1: device is not ready.` / `executeRequest: request failed to start!`
+  at `:450-451`, `:1772-1778` and the tail. This configuration deliberately removed
+  `sheng-data-persist=2`, so Data has only the read-only seed (`PersistOverlay` Kept, state 7). That is
+  the price of the userdata write boundary, not a regression. There is no panic in the file: 19 lines
+  match `panic`, of which 2 are `debug_log_init: Error!! gPanicBase is still not initialized`, 16 are
+  `panic-on-crash disabled via boot-arg`, and 1 is the `launchd` boot-args row that carries
+  `panic_on_crash_disabled=1`.
+
+## Upstream evidence
+
+### The tablet's own device tree (read this round, not upstream)
+
+The owner's stock restore left the vendor `dtbo.img` on this host. Canonical copy:
+`C:\Users\BangBang\Desktop\UniXNU-dby_w09-full-stock-restore\images\dtbo.img`, 25,165,824 B, sha256
+`ca515681ea8ecfc1d3ea48dfad8980b21afa351b7c9ec8e2939b28b363a185f0`. Two byte-identical redundant copies
+exist and are listed only so a future reader does not think a second image was found:
+`C:\Users\BangBang\Desktop\UniXNU-dby_w09-build-handoff-46217000438\stock-boot\dtbo.img` and
+`C:\Users\BangBang\Downloads\dbyw09_harmonyos2\images\dtbo.img` (same size, same sha256). The DTBO header
+(big-endian, as the Android format specifies) reads magic `0xd7b7ab1e`, `total_size` 2,788,251,
+`entry_count` 9, `page_size` 4096; every entry begins with a valid FDT magic `0xd00dfeed` and sizes
+309,509-309,853 B.
+
+Decoding the structure block of that binary (read-only; these are the bytes Huawei's ABL applies on the
+stock device) gives the nodes below. The full walk was done on overlay 0 (offset 320) and overlay 4
+(offset 1,239,380); each of the nine blobs was also read on its own to confirm it carries the
+`qcom,usb-pdphy@1700`, `qcom,qpnp-pdphy`, `typec@1500` and `qcom,default-sink-caps` strings. Under
+fragment `qcom,pm8150b@2`:
+
+```
+qcom,usb-pdphy@1700
+  compatible        = "qcom,qpnp-pdphy"
+  reg               = <0x1700 0x100>
+  interrupts        = <2 0x17 0x00 1>,<2 0x17 0x01 1>,<2 0x17 0x02 1>,<2 0x17 0x03 1>,
+                      <2 0x17 0x04 1>,<2 0x17 0x05 1>,<2 0x17 0x06 1>,<2 0x17 0x07 1>
+  interrupt-names   = sig-tx, sig-rx, msg-tx, msg-rx, msg-tx-failed,
+                      msg-tx-discarded, msg-rx-discarded, fr-swap
+  qcom,default-sink-caps = <0x1388 0x07d0 0x2328 0x05dc>
+  vdd-pdphy-supply  = <0xffffffff>   (PHANDLE_NONE)
+  vbus-supply       = <0x08>  vconn-supply = <0x09>
+
+qcom,qpnp-smb5/qcom,typec@1500
+  reg               = <0x1500 0x100>
+  interrupts        = <2 0x15 0x00 1>,<2 0x15 0x01 3>,... <2 0x15 0x07 1>
+  interrupt-names   = typec-or-rid-detect-change, typec-vpd-detect, typec-cc-state-change,
+                      typec-vconn-oc, typec-vbus-change, typec-attach-detach,
+                      typec-legacy-cable-detect, typec-try-snk-src-detect
+```
+
+Decoded, `qcom,default-sink-caps` is the tablet's own default sink table: 5000 mV / 2000 mA and
+9000 mV / 1500 mA. It supersedes the third-party status of this number: until this read, "stock sink PDOs
+5 V/2 A and 9 V/1.5 A" was only a same-tablet Linux board record (`docs/pd-upstream-development-2026-11-28.md`,
+P0, citing `youzjuzi/dby-w09-kernel`'s `dts/provenance.md`). Now it is declared by the tablet's own device
+tree, so the 13.5 W ceiling on that table has an in-device DT basis. It is still only a declaration: the
+DT says what the PMIC would advertise if a policy ran, and no policy runs in this image.
+
+### The two device trees are structurally different, and that limits what may be reused
+
+This is the part of the evidence that decides the next step, so it is stated plainly. On this tablet:
+
+- `qcom,typec@1500` has **one** `reg` entry, `<0x1500 0x100>`, and lives under `qcom,qpnp-smb5`;
+- the PD PHY is a **separate** node `qcom,usb-pdphy@1700`, compatible `"qcom,qpnp-pdphy"`,
+  `reg = <0x1700 0x100>`, with its own eight interrupts on peripheral `0x17`/offsets `0x00..0x07`;
+- the Type-C node's eight interrupts are on peripheral `0x15`/offsets `0x00..0x07`.
+
+Mainline (`pm8150b.dtsi` + `qcom_pmic_typec.c`) instead puts the Type-C port in one node whose `reg` lists
+**both** windows, `<0x1500>, <0x1700>`, and hands the second base to `qcom_pmic_typec_pdphy_probe()`; its
+`qcom_pmic_typec_pdphy.c` then addresses `MSG_CONFIG 0x40`, `TX_SIZE 0x42`, `TX_CONTROL 0x44`,
+`EN_CONTROL 0x46`, `RX_SIZE 0x48`, `RX_STATUS 0x4A`, `RX_ACK 0x4B`, `BIST 0x4E`, `TX_BUFFER_HDR 0x60`,
+`RX_BUFFER 0x80` from that base.
+
+`qcom,qpnp-pdphy` is the *older* Qualcomm USB-PD ABI, not mainline's tcpm binding, and its property set
+(`qcom,default-sink-caps`, `vbus-supply`, `vconn-supply`) is not the mainline one either. That structural
+difference was the reason the offsets above could not be assumed to apply here, so the vendor driver was
+then located and read.
+
+**Vendor register definition, obtained.** The binding `qcom,qpnp-pdphy` is implemented by
+`drivers/usb/pd/qpnp-pdphy.c` (`CONFIG_QPNP_USB_PDPHY`, `obj-$(CONFIG_QPNP_USB_PDPHY) += qpnp-pdphy.o`),
+readable at
+[git.codelinaro.org/clo/la/kernel/msm-4.19 LA.UM.9.12.c25](https://git.codelinaro.org/clo/la/kernel/msm-4.19/-/raw/LA.UM.9.12.c25/drivers/usb/pd/qpnp-pdphy.c);
+the same file is byte-identical on LA.UM.8.12.c25, LA.UM.9.15.c25, LA.UM.10.2.1.c25 and LA.UM.11.2.1.c26
+(sha256 prefix `a439a4f5c8ba`). It defines, from the same `0x1700` base, `MSG_CONFIG 0x40`, `TX_SIZE 0x42`,
+`TX_CONTROL 0x44`, `EN_CONTROL 0x46`, `RX_SIZE 0x48`, `RX_STATUS 0x4A`, `RX_ACKNOWLEDGE 0x4B`,
+`FRAME_FILTER 0x4C`, `BIST_MODE 0x4E`, `TX_BUFFER_HDR 0x60/0x62`, `RX_BUFFER 0x80` — **the same twelve
+offsets as mainline, one for one.** What differs between the two bindings is where the base comes from
+(here the node's own `reg`, upstream the second `reg` of `typec@1500`) and which driver structures the
+engine (here `usbpd_create()`, upstream tcpm); the register window is the same block either way.
+
+Two consequences follow for a probe, and both are narrower than "must wait for a definition":
+
+- The offsets are usable with a citation. What remains unproven is narrower: that this unit's firmware
+  drove the block at all, and whether any byte of it behaves as read-to-clear.
+- The vendor driver's `pdphy_probe` performs **no register I/O whatsoever** — it allocates, takes the
+  parent regmap, reads `reg`, gets `vdd-pdphy`, requests seven interrupts by name (`fr-swap` is not
+  requested) and calls `usbpd_create()`. There is therefore no identity register to imitate; the first
+  access happens in `pd_phy_open` on attach. The only "clear" in this block is the **write** of
+  `RX_ACKNOWLEDGE 0x4B = 0`, which hands the receive buffer back to the hardware; whether a *read* of
+  `0x4B` also drops the pending-message token is not proven by the source. `0x48`/`0x4A` only carry
+  meaning inside the message interrupts, and `0x60/0x62/0x80` are the FIFO window, whose reads can move a
+  pointer. A read-only probe should therefore stay on `0x40`, `0x44` and `0x46` — the bytes whose reads
+  the drivers themselves perform or whose value is stable configuration — and leave the rest alone.
+
+Nothing in this image binds either binding: `dts/dby_w09.dts` is the board's own hand-written tree and
+carries no pm8150b Type-C or PD-PHY node, so the ADT handed to XNU says nothing about these blocks at
+all. A future component should follow the vendor node, not the upstream compatible, and must not assume
+an interrupt exists until one is attached.
+
+Nothing in this image binds either binding: `dts/dby_w09.dts` is the board's own hand-written tree and
+carries no pm8150b Type-C or PD-PHY node, so the ADT handed to XNU says nothing about these blocks at
+all. A future component should follow the vendor node, not the upstream compatible, and must not assume
+an interrupt exists until one is attached.
+
+### Qualcomm's upstream pm8150b definition
+
+Public GPL sources, each retrievable from the path shown after `torvalds/linux.git/plain/`:
+
+- `arch/arm64/boot/dts/qcom/pm8150b.dtsi` —
+  `pm8150b_typec: typec@1500 { compatible = "qcom,pm8150b-typec"; reg = <0x1500>, <0x1700>; ... }`,
+  with eight interrupts `<0x2 0x17 0x00..0x07>` named `sig-tx`, `sig-rx`, `msg-tx`, `msg-rx`,
+  `msg-tx-failed`, `msg-tx-discarded`, `msg-rx-discarded`, `fr-swap`.
+- `Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml` — `reg` is "Type-C port and pdphy SPMI
+  register base offsets"; the pm8150b branch requires `reg maxItems: 2` and `vdd-pdphy-supply`.
+- `drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c` — reads the second `reg` entry and calls
+  `qcom_pmic_typec_pdphy_probe(...)`; the pm8150b `.pdphy_res` names the pdphy resource, while the pmi632
+  entry carries `/* PD PHY not present */` as the counter-example.
+- `drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c` — the register window this base opens:
+  `MSG_CONFIG 0x40`, `TX_SIZE 0x42`, `TX_CONTROL 0x44`, `EN_CONTROL 0x46`, `RX_SIZE 0x48`,
+  `RX_STATUS 0x4A`, `RX_ACK 0x4B`, `BIST 0x4E`, `TX_BUFFER_HDR 0x60`, `RX_BUFFER 0x80`.
+
+URLs: `https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/arch/arm64/boot/dts/qcom/pm8150b.dtsi`,
+`.../Documentation/devicetree/bindings/usb/qcom,pmic-typec.yaml`,
+`.../drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c`,
+`.../drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c`.
+
+The two sources agree on the fact this round needed — the PD PHY is the SPMI window at `0x1700` whose
+eight interrupts are exactly `sig-tx ... fr-swap`, addressed by peripheral `0x17` in both trees. They
+differ on the compatible (`qcom,qpnp-pdphy` vs `qcom,pm8150b-typec`), on the node grouping (two nodes vs
+one node with two `reg` entries), and on which peripheral carries the Type-C interrupts.
+
+## What is still not evidence
+
+1. **A definition is not a measurement.** Every word above about `0x1700` describes what Qualcomm's and
+   Huawei's device trees say the block is. Nothing on this board has read a byte from it, so the remaining
+   gaps are exactly three and no wider: (i) not one register of the `0x1700` block has been read on the
+   device; (ii) this host holds the tablet's device tree only as the DTBO binary — no DT *source*, and the
+   decompiled tree was not kept; (iii) the image's own ADT (`dts/dby_w09.dts`) contains no pm8150b Type-C
+   or PD-PHY node, so the kernel is told nothing about the block.
+2. **The register map is now known, and it agrees with mainline.** The vendor binding `qcom,qpnp-pdphy`
+   is implemented by `drivers/usb/pd/qpnp-pdphy.c`, whose twelve offsets from `0x1700` are identical to
+   mainline's `qcom_pmic_typec_pdphy.c` (see the structural section above). The census proves the
+   peripheral is present, mapped and writable by this EE. What is still unproven is that this unit's
+   firmware ever drove the block, and whether any byte of it is read-to-clear.
+3. **There is no vendor device-tree source, only the binaries.** The overlays were read from the binary and
+   are not part of this repository; the base DTB they apply to (the stock kona DTB, 541,809 B) is not
+   tracked here either. Anyone re-deriving this must start from the canonical path and sha256 above.
+4. **Sink capability is a default table, not an observed contract.** `qcom,default-sink-caps` is what the
+   PMIC would advertise if a policy ran. No Source_Capabilities, Request, Accept, PS_RDY or VBUS reading
+   has been captured on this device, and the running image has no PD policy engine at all.
+5. **The census capture is not a write-free boot** (`tier=2 writes=1`, see above), so it cannot be cited
+   as evidence about a PMIC that was never written.
+6. **`irq-owner=63` is unexplained.** The census prints an interrupt owner of 63, and no PMIC interrupt
+   is attached on this board (`native_battery_stats[9] = 0` in earlier rounds). This document does not
+   interpret that number; it is recorded so that the next reader does not mistake a census field for an
+   attached IRQ.
+
+## Consequences for the PD plan
+
+What changes: P0 of `docs/pd-upstream-development-2026-11-28.md` ("identify the PD owner") is answered at
+the device-tree level. The owner is the `0x1700` SPMI window of the PM8150B at USID 2, it is the same
+block that carries the Type-C state machine, this EE may write it, and the tablet's own default sink
+table is 5 V/2 A plus 9 V/1.5 A. That table caps a defensible fixed-PD request at 13.5 W; the owner's
+22.5 W ceiling stays a ceiling, not a target, and the 5 V fallback stays the first checkpoint.
+
+What does not change, and is the reason this round stops where it does:
+
+- No register on `0x1700` has been read. The offsets are now known with a citation, so the step after this
+  document is a single step: run a read-only probe at base `0x1700` on a `dby-battery=1` payload so the boot
+  itself is write-free. The probe stays on `0x40`, `0x44` and `0x46` — a byte the drivers read themselves, a
+  byte they read back, and the enable state — and deliberately does not touch `0x48`/`0x4A` (only meaningful
+  inside the message interrupts), `0x4B` (the token the driver clears by writing zero, with no proof that a
+  read leaves it alone) or the FIFO window `0x60`/`0x62`/`0x80` (reads can move a pointer). Reading an
+  unknown offset in a block like this can consume state instead of observing it.
+- Success for that probe is every byte answering with `why=ok`, and `msgcfg` reporting a spec revision and
+  role rather than an all-ones or all-zeros default; a `why` other than ok means this EE's ownership differs
+  from the vendor's and the plan stops there. The probe prints the failure reason per byte and never a zero
+  for an unanswered read.
+- Reading those registers will still not negotiate anything. A contract needs a TCPM/PD policy that does
+  not exist in this image; `DbyBattery`'s ICL ladder remains an APSD/AICL current limit and is not a PD
+  request. The five prohibitions recorded in the power area (no PMIC configuration write, no charger
+  configuration, no bark/bite, no invented logging, no invented capacity) are untouched.
+- Port type already has a second source inside the same tree: the vendor node's Type-C interrupt names
+  and `qcom,default-sink-caps`. What is still missing is a live reading of the port's role and the
+  attached source's capabilities, which is a measurement, not a document.
+
+## Gate baseline drift
+
+Run `46312249201` (checked out `38fcdfd1670aef43eaae76aee63d50638c19a86e`, `runlog-46312249201.txt:98`,
+`:129`) built every target successfully and then the pre-flash gate printed `checks=93 pass=86 fail=7`
+(`runlog-46312249201.txt:2491`), with these seven rows at `:2484-2490`:
+
+| FAIL row | Attribution |
+| --- | --- |
+| `标记串 触摸面板厂商路径 'Novatek' x0` | stale baseline marker. The payload that did reach the desktop on 2026-11-29 (`6b0cc6ca…`, the `payload.img` in this tree, 218,103,808 B) contains `Novatek` 0 times, `DbyTouch` 106 times and `NVT` 5 times — the vendor literal was renamed and the marker at `scripts/check-regression.py:189` was not. |
+| `将刷镜像含 触摸面板厂商路径 'Novatek' x0` | the same marker read from `payload.img` instead of the kernel; same cause. |
+| `对照已验收基线没有丢参数 sheng-data-persist=2` | the one owner-approved exception: this round is SHLOG-only and the argument was removed on purpose (`2a70f8d`). |
+| `payload 输入 trust_cache_sha256 与基线一致` | per-run input. The owner trust key and the addon CDHash are generated each run; baseline pins `400d5667…` (`scripts/regression-baseline.json:67`), this run produced `0f16008c…`. |
+| `payload 输入 gpu_addon_sha256 与基线一致` | same; baseline `a267725c…` (`:68`) vs run `d69b8e98…`. |
+| `payload 输入 data_ramdisk_sha256 与基线一致` | same; baseline `423d4000…` (`:69`) vs run `3071d9c3…` (a new Data seed). |
+| `ADT 与已验收启动只差 /chosen random-seed 长度 15020 != 14736` | three differences, all explained: `/chosen/random-seed` 64 B -> 256 B (`+192`; core `scripts/unixnu/devicetree.py:308-309` writes `os.urandom(256)` and its comment records that xnu-12377 panics with fewer), the `/product/camera` node (`+92`; `board.toml:948` `[adt.product.camera.u32] flash = 1`, which the 2026-11-08 accepted boot obviously cannot contain), and `/chosen/unique-chip-id`, whose value is a build input (a CI secret) and whose length does not change. `+284 = +192 + 92`, no other difference. |
+
+The baseline is dated: `scripts/regression-baseline.json:72` says the accepted boot is 2026-11-08
+(`ord203`) with the three carriers re-recorded on 2026-11-09 for run 42504049040, and
+`scripts/regression-baseline-adt.adt` is 14,736 B. The last commit that touched either file is `590e72d`
+(2026-11-26). So the gate is currently comparing a 2026-11-30 tree against a 2026-11-08 boot, and none of
+the seven rows is an artifact regression.
+
+No baseline was re-recorded and `scripts/check-regression.py` was not edited. Re-recording means pinning a
+boot that works — the last one is the 2026-11-29 payload, which is not this configuration — so the honest
+state is "gate red for known, dated reasons", not a green gate obtained by moving the reference. Until a
+boot from the current configuration reaches the desktop, every future gate run must be read against the
+table above rather than against its exit code.
