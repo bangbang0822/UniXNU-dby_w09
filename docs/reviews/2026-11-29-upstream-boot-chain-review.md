@@ -337,3 +337,22 @@ Reading the boot configuration out of `payload.img` directly (FAT file `/EFI/Uni
 Two consequences follow. First, `sheng-log-replay=1` was already active in every boot of this session, so a zero-byte CDC read is not evidence that the writer failed - it is evidence that the console path delivered nothing, and the replay never reached the host. Second, the persistent window is written only if the UFS root opens, so reading it cannot be the first diagnostic step.
 
 A read-only discriminator was therefore prepared from the same payload: `payload-ufsprobe10.img`, 218,103,808 bytes, SHA-256 `a5a185485c2dceae177d87d38ac124c16fd7786285131be42f16d79d6562a9bd`. Only two things differ from `payload.img`: inside the boot configuration `native-ufs-root=1` became `native-ufs-probe=10` (args 997 characters, still under the 1000-byte gate), and the FAT directory entry length moved from 1389 to 1391 because the token is two characters longer. The file occupies a single 2048-byte cluster, so the new bytes fit in place; a byte diff of the whole image reports 743 differing bytes confined to the configuration cluster plus that one directory field. The probe path reads controller state, READ CAPACITY, the live GPT and the first userdata block and prints `manifestStatus`, the two magic words and the SMMU/controller snapshot through `panic()` (`drivers/ShengUfs/NativeUfs.cpp:2717-2810`); it issues no write, so it can answer the SHNGROOT question without touching `userdata`.
+
+## Owner approval: writing `userdata` is permitted for this recovery
+
+On 2026-11-30 the owner answered the policy question directly with "写userdata", approving the `userdata` write that the SHNGROOT diagnosis requires. This is recorded because `AGENTS.md` states that a change the owner has not approved is not flashed, and because `README.md:206-214` forbids re-imaging `userdata` while the upstream installation procedure requires exactly that step (`UniXNU/docs/guide/userdata.md:92-101`).
+
+Scope of the approval, as this investigation understands it:
+
+* the write target is the `userdata` partition of `W3VBB22117206180` only;
+* its content is the image built by `unixnu build userdata` from the pinned `ipados-17.7.11-21H461` restore, which is the "unchanged OS/SystemOS disk images behind the SHNGROOT manifest" form the driver expects (`UniXNU/docs/building.md:312-316`);
+* nothing else is written in the same step, and `userdata` is not touched again until a boot has been observed.
+
+What the write destroys: the tablet's current `userdata` contents. The owner-run official toolkit already cleared this partition (`MatePad11Toolkit_v3.3.4/logs/20261129.log:13,125-129`), so the practical loss is whatever the stock HarmonyOS system created since that restore, not the original iPadOS root volume that predates it.
+
+Preconditions before the write, all still to be met at the time of this note:
+
+1. The IPSW members `OS` and `Cryptex1,SystemOS` must be fetched; no IPSW and no `userdata-root.img` exists on this host (`/root/UniXNU/out/ipsw` absent, `find` over `/root` and the desktop artifact returned nothing).
+2. `lzfse` must be installed for the Linux decoder (`pip install --break-system-packages lzfse`), since Ubuntu 24.04 marks the interpreter externally managed.
+3. The built image must be verified: `SHNGROOT` magic, version 1, two windows (`OS`, `SystemOS`), image size inside the partition capacity.
+4. The live `userdata` geometry must be read from the device before flashing; the record holds two disagreeing capacity figures (`porting.toml:266` notes the backup GPT implies 114,521,276,416 bytes while a `fastboot` query reported 87,595,810,816 bytes), so the number used for the write comes from the device at flash time, not from this record.
