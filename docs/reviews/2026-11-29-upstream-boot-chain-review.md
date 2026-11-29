@@ -110,3 +110,11 @@ The HarmonyOS package contains more than the boot chain. Its included text file 
 The controlled recovery performed here wrote stock `boot`, `dtbo`, `preload`, and all eight available `vbmeta*` partitions. It did not write `super`, `version`, modem/firmware, recovery, or any userdata partition. Because the owner reports visible rebooting after the partial restore, the remaining stock-baseline hypothesis is an incomplete package restore, but there is no host-side evidence yet that the current `super` or firmware partitions are mismatched.
 
 A full package restore is therefore a separate high-impact operation. It must be approved before execution, and it must exclude `userdata` even though the package itself has no userdata image in its `images` listing.
+
+## AVB flag verification
+
+A read-only parser checked the AVB headers of all eight extracted stock images. Each begins with `AVB0`, uses algorithm type `1`, and has header `flags = 0`. The device still reports `Verity mode: false` through `fastboot oem device-info` after those stock images were written.
+
+The earlier experiment with `--disable-verification --disable-verity` allowed the custom `boot` write to complete but the device returned to fastboot. The later restore of stock `vbmeta` and all chained stock `vbmeta_*` images also did not produce a stable owner-observed boot. AVB is therefore part of the boot decision, but the recorded experiments do not identify it as the sole cause. The remaining evidence points to the complete firmware/system package state or an ABL image-layout requirement.
+
+The untracked `dpu-latch-touch-issue-response.md` concerns display and touch diagnostics after an OS boot. It does not provide evidence for this pre-OS ABL failure and remains outside this change.
