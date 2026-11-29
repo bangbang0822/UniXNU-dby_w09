@@ -118,3 +118,11 @@ A read-only parser checked the AVB headers of all eight extracted stock images. 
 The earlier experiment with `--disable-verification --disable-verity` allowed the custom `boot` write to complete but the device returned to fastboot. The later restore of stock `vbmeta` and all chained stock `vbmeta_*` images also did not produce a stable owner-observed boot. AVB is therefore part of the boot decision, but the recorded experiments do not identify it as the sole cause. The remaining evidence points to the complete firmware/system package state or an ABL image-layout requirement.
 
 The untracked `dpu-latch-touch-issue-response.md` concerns display and touch diagnostics after an OS boot. It does not provide evidence for this pre-OS ABL failure and remains outside this change.
+
+## Full stock restore result
+
+The owner authorized a full restore from `DBY_W09_HarmonyOS_2.0_By_MuxMu(1).zip`. The 43 image files under the package `images` directory were extracted, hashed in `C:\Users\BangBang\Desktop\UniXNU-dby_w09-full-stock-restore\manifest.json`, and flashed with a script that excluded `userdata`, `userdata_a`, and `userdata_b`. The complete fastboot transcript is `C:\Users\BangBang\Desktop\UniXNU-dby_w09-full-stock-restore\fastboot-full-restore.log`.
+
+All 43 transfers and writes returned `OKAY`, including `super` in seven sparse chunks, followed by `fastboot reboot`. After reboot, eight checks over approximately 40 seconds reported Huawei USB `VID_12D1&PID_10DB` and no fastboot device. `adb devices -l` remained empty because adb authorization was not available. This is host-side evidence that the tablet left fastboot on the full stock package. The screen state and user-space boot are still device-side observations.
+
+The full restore establishes the stock HarmonyOS 2.0 DBY-W09 baseline. The next UniXNU experiment must start from this baseline and change one boot variable at a time. The gzip UEFI candidate remains unflashed.
