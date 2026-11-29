@@ -144,3 +144,19 @@ Repeating the same manual full package flash is not a new diagnostic variable. T
 The owner ran the MatePad 11 Toolkit manually while the host monitored its new log `C:\Users\BangBang\Downloads\MatePad11Toolkit_v3.3.4\logs\20261129.log`. The tool selected `C:\Users\BangBang\Downloads\dbyw09_harmonyos2\images`, used `基础刷机 (模式: clean, keep_unlock)`, and reported all 43 partitions successful with zero failures. It cleared data, rebooted, and then reported the device disconnected during post-reboot detection. The log records no partition write error.
 
 After the reboot, host monitoring for approximately 60 seconds saw Huawei USB `VID_12D1&PID_10DB` continuously and no fastboot enumeration. This is the cleanest available host-side result after the owner-run official restore. The screen symptom still requires owner observation because adb authorization is unavailable.
+
+## Breakthrough: ABL accepts the self-built UEFI image when the boot DTB is the real device tree
+
+The failure that kept the tablet in fastboot was the boot image device tree, and it became reproducible only after the full stock restore returned the `dtbo` partition to Huawei's own image.
+
+Evidence chain:
+
+1. The UEFI tree documents the requirement at `Resources/Configs/dby_w09.toml:41-45`: the header DTB must carry `rootparam` and be compiled with `dtc -@`, because the `dtbo` overlay's `__fixups__` resolve against it; without it ABL reports `ApplyOverlay: ufdt apply overlay failed` and exits to fastboot. That note was written when the device carried a small custom `dtbo`.
+2. The restored stock `dtbo.img` is not that small overlay: the image header reports `entries=9`, `entry_size=32`, and each overlay is about 309 KB. A 359-byte base DTB that only defines `/rootparam` cannot satisfy those overlays.
+3. The stock boot image ships a full Qualcomm kona device tree: the header `dtb_size` is 1,620,082 bytes and the FDT itself decodes to `totalsize=541809` with `compatible = "qcom,kona"`, `qcom,msm-id = <0x164 0x20001>` and a `huawei_edk2_charger` node.
+4. A candidate was built with that stock DTB in place of the stub (`Resources/DTBs/dby_w09-stock.dtb`, 541,809 bytes) and nothing else changed: `Mu-dby_w09-stockdtb-debug.img`, 8,945,664 bytes, SHA-256 `5655f75e7104a1579e729fe0a25bb2eb5b778e2bd79eba19742b4c45aa793047`, header v2, raw kernel 8,388,800 bytes, `dtb_size = 541809`, `dtb_addr = 0x1f00000`.
+5. `fastboot flash boot` of that image returned `Sending 'boot' (8736 KB) OKAY` and `Writing 'boot' OKAY`. After `fastboot reboot` the device did **not** return to fastboot: twelve checks over 60 seconds reported Huawei composite USB `VID_12D1&PID_10DB` with HID keyboard/mouse and vendor collections, and the owner confirmed the screen reached UEFI.
+
+This supersedes the earlier assumption that AVB or the payload was blocking the handoff. The previous stub-DTB image returned to fastboot because ABL could not apply the stock `dtbo` overlays over it; AVB flags were a separate variable and did not change that outcome.
+
+The kernel still does not start, and the immediate reason is that `preload` currently holds the restored stock Huawei image rather than the UniXNU payload. The intended payload is `images/ipados-17.7.11-21H461/dby_w09/payload/payload.img`, 218,103,808 bytes, SHA-256 `6b0cc6ca17ffd19150c7a4999b0daad5fe42801f6d08a1068359e081a3a770ef`. Flashing that payload is the next single-variable step.
