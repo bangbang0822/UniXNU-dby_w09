@@ -1200,3 +1200,171 @@ None of it is a device result. The payload report still says `hardware_tested: f
 `pd tail` or `pdphyrq` row; whether a hot-plug lands inside sixty seconds, whether the latched status at `0x18`
 reads non-zero (once the address is corrected) on this unit, whether the poke's rotating id is answered, and
 whether the `lat` names match the bits (H2) are all open. The instrument exists; the rows do not.
+
+## I. The request round: a contract is asked for, and two red lines are crossed
+
+This section is appended on the terms of G and H: code, host checks and one built image, not a device
+reading. It is the first round in which `package/DbyBattery.cpp` asks a source for a contract instead of
+only listening to one, and it supersedes three sentences of H - the latch address in H2, the unchanged
+write set in H4, and the interval H1 records. The diff against `3ed570b` is 917 insertions and 165
+deletions in that one file, which is the whole commit.
+
+### I1. The mechanism: caps, choice, RDO, Request, Accept, PS_RDY
+
+A `Source_Capabilities` - data message type 1 with a non-zero object count in header bits 14:12 - is
+walked object by object, and only a Fixed PDO (type 0) with a non-zero voltage and a non-zero maximum
+current counts as an offer. The choice is the highest voltage inside 9.000-9.500 V; if nothing falls in
+that band, the 5 V object in 5.000-5.200 V with the largest current. The ceiling is the sink's own table
+and not the source's: the 9 V operating current is `min(the object's maximum, 1500 mA)` and the 5 V one
+`min(the object's maximum, 2000 mA)`, the 9 V/1.5 A and 5 V/2 A this unit's device tree declares.
+
+The Request's data object follows the RDO layout the same header page documents: object position 1-based
+in bits 31:28, USB Communications Capable in bit 25, No USB Suspend in bit 24, operating current in bits
+19:10 and maximum in bits 9:0, both in 10 mA units. The header is `0x1042 | msgid << 9` - one data object,
+revision 1 (PD 2.0), power role 0 (sink), data role 0 (UFP), type 2 - and its two bytes are stored low
+first at 0x60/0x61. The MessageID comes from `pdNextMsgId()`, the single counter every frame shares,
+because the Request must carry the id *after* the `Get_Source_Cap` it answers and a source drops a repeated
+id as a retransmission. `TX_SIZE 0x42` keeps the address it always had and takes a second value: `0x01`
+(2 header bytes - 1) for every control frame, `0x05` (2 header + 4 data - 1) for this one data-object
+frame. The object itself is written to `0x62..0x65`, little endian, low byte first (`:2302-2306`).
+
+The reply is followed to the end: `Accept` (3) opens the second 500 ms window and `PS_RDY` (6) makes the
+contract, with the row printing the voltage and current the Request asked for. A `Reject` (4), `Wait` (12)
+or `Not_Supported` (16) is printed and *nothing is re-sent* - the answer to a refused Request is to wait
+for the source's next capabilities, not to try another PDO. A `PS_RDY` also stops the tail's 8 s pokes and
+clears `pdAwaitCaps`; the window keeps listening and would still answer a *new* `Source_Capabilities`,
+because that is a renegotiation and not a retry. No `Soft_Reset` and no `Hard_Reset` is ever sent.
+
+### I2. One answer path replaced five copies of "take the frame"
+
+The first independent review failed this work on one point (P0), and it was a path rather than a parser:
+stage B - the one place a healthy source is *guaranteed* to answer, because it answers the probe's own
+`Get_Source_Cap` - took the frame and dumped its hex without replying. A source waits `tSenderResponse`
+(24-30 ms) for a Request and then resets the port, so on every boot a compliant charger was being reset by
+this file and the recovery then produced more resets. Stage A and the tail carried the same shape, and the
+Request could only ever go out from whichever of them happened to run first.
+
+The fix separates the four steps and makes every caller use them: `pdTakeFrameFast()` (`:2253`) is the
+hardware take and prints nothing; `pdChooseCaps()` (`:2437`) is pure memory and prints nothing;
+`pdAnswerCaps()` (`:2488`) chooses and stores the Request; `pdCapsRows()` (`:2506`) is the only printer. All
+five places now go through that path: stage A's stale token (`:1797`), stage B's own answer (`:1834`), the
+tail's ordinary 10 ms poll (`:2714` through `pdTailToken()`), the tight 500 ms window a poke opens (the same
+`pdTailToken()`), and the handshake's wait (`:2581`, which shares the take and `pdAnswerCaps()` and keeps
+its own Accept/PS_RDY rows). The old `pdTakeFrame()` and `pdHex()` are deleted from the file, not renamed
+and kept.
+
+Three other defects were fixed in the same round. A received Hard Reset used to be answered by a 1700 ms
+blind sleep that woke after the source had already re-announced its capabilities, so the caps sat latched
+and unanswered and the recovery manufactured the next reset; `pdHardResetRecover()` (`:2378`) now writes the
+vendor's own enable pair - a read-modify-write 0 -> 1 edge on 0x46 with the other seven bits carried through
+both stores unchanged, 0x4C = 0x21, 0x4B = 0 - then waits 50 ms and returns, leaving the tail's polls
+listening when the announcement arrives. The tail asks on its own only after 2 s with no frame of any kind
+(`kPdQuietAskMs`). "No logging inside the window" became a mechanism: `pdQuiet` gates the ladder diagnostics
+in `writeByte()`/`readByte()` on `changed && !pdQuiet` (`:1025`), every return path clears it, and
+`pdAnswerFrame()` clears it once more unconditionally so it cannot stick. A failed take now attempts the
+0x4B release on every early path (best effort, its verdict printed as `rel=`), and consecutive failures
+back off 50 polls, then 200, then write the receiver off - at most three "take failed" rows and one
+"rx stuck" row, which is what keeps a broken receiver from flooding a ring that holds a few hundred lines.
+
+The tail's interval is 10 ms, not 100 ms (`kPdTailPolls = 6000`, `kPdTailMs = 10`, `:572`), and H1's
+`600 x 100 ms` is superseded: a hand-plugged charger announces itself with a single `Source_Capabilities`
+and waits 24-30 ms for the Request, so a 100 ms poll answers structurally outside the budget. The window is
+still 60 s, and a read of 0x4A is still made once after it, not once per poll.
+
+### I3. The latch address moves from 0x11 to 0x18, and 0x14 is never written
+
+H2 recorded that this version read `0x11` for the latched status and called it an implementation error;
+this commit is that correction. `kAdPdIntLatchedSts` is `0x18` (`:434`), `INT_LATCHED_STS`; `0x11` is
+`INT_SET_TYPE`, an edge/level configuration byte, and `0x14` is `INT_LATCHED_CLR`, a write-one-to-clear
+register that is never written here because a clear would destroy exactly the history the read exists to
+recover (`drivers/spmi/spmi-pmic-arb.c:655-664` names all four offsets). The bit names the decode uses
+remain the device tree's eight interrupt names in order - bit0 `sig-tx`, bit1 `sig-rx`, bit2 `msg-tx`,
+bit3 `msg-rx`, bit4 `msg-tx-failed`, bit5 `msg-tx-discarded`, bit6 `msg-rx-discarded`, bit7 `fr-swap` -
+and that order is still an inference from the DT, not a measurement one name at a time. The pair is read
+before the open, when the tail closes and after every Request that leaves (`pdIntRow()`, `pdTxLatchRow()`),
+and never written.
+
+### I4. The two red lines, and the authorisation that is not in hand
+
+Two boundaries this record had stated are crossed by this commit, and the second one is not covered by the
+authorisation this file holds:
+
+```
+「不发任何数据对象」        「0x62 永不写」
+```
+
+The file now sends one data object - the Request's RDO - and writes its four bytes at `0x62..0x65`. The
+reason is structural rather than convenient: a `Request` is a frame with exactly one data object, the
+object starts at 0x62, and without it there is no 9 V contract and no PD charging to observe at all. The
+alternative was a probe that can ask a source for its capabilities and never answer them.
+
+The owner's authorisation so far is *extend the write set to the PD PHY*, and sending a data frame is
+strictly outside that sentence. This commit's state is therefore: the code is written, host-compiled with
+zero diagnostics, and built into `payload-request4.img` (sha256 `7948ee64…`, kernel `295b8bb9…`), and **no
+owner authorisation to write a data object exists yet**. The record update this section and the `power`
+findings belong to is the first thing that was owed; it is not that authorisation. The payload carrying
+`Request` must not be flashed until the owner's authorisation is given and written into `porting.toml` as
+its own entry.
+
+`0x42` is the one place where "the write set grew" needs a qualifier, and it is not a new address: the size
+register keeps its address and its values grow from `0x01` to `0x01` or `0x05` - a control frame or a frame
+with exactly one data object. That is a second call site, not a new address. The rest of the list is
+unchanged: `{0x40 through pdShape()'s masked read-modify-write, 0x42, 0x44, 0x46, 0x4B (0x00 only), 0x4C,
+0x60, 0x61, 0x62..0x65}`, and `0x11`, `0x14`, `0x15` and `0x16` are written nowhere.
+
+### I5. The two independent reviews: FAIL first, then PASS-WITH-MINOR
+
+The first round failed on the P0 of I2 (stage B did not answer) and on one P1 (the 1700 ms blind sleep
+would amplify a reset into a loop). The second round, against the corrected tree, returned
+PASS-WITH-MINOR: all six must-fix items were confirmed closed and it raised no P0. The P1/P2/P3 it added -
+the handshake having to type-check a data message before treating it as capabilities, the take-failure
+flood, and the pokes still going out after a contract - were fixed in the third revision, and the third
+revision is the tree this commit carries. The PASS-WITH-MINOR verdict predates those three edits; what
+covers the final bytes is the compile and the write-set audit of I6, not a third protocol review.
+
+### I6. What was checked without the tablet
+
+Compile: the recorded `IOPlatformExpert.cpo.json` command replayed with clang-24, the real XNU and IOKit
+headers and the board warning set (`-Wall -Wextra -Werror` plus its `-Wno` list, the recipe
+`scripts/build-gop-legacy-display.py:306` appends and `:493-496` uses for this file) answers both
+`-fsyntax-only` and a real `-c` with exit 0 and an empty log. The object is a 425,480-byte Mach-O 64-bit
+arm64 (magic `0xfeedfacf`, `cputype 0x0100000c`), and it was built from a staged copy whose md5
+`2544a93bb7bc3d902f4c8fdcdad27d45` is byte-identical to this commit's `package/DbyBattery.cpp`, 3,482
+lines.
+
+Write set: every `writeByte()`/`maskedWrite()` call that addresses the PD PHY covers exactly
+`{0x40 (only through pdShape()'s masked read-modify-write), 0x42 (0x01 and 0x05), 0x44 (0x00 and 0x61),
+0x46, 0x4B (0x00 only), 0x4C (0x21), 0x60, 0x61, 0x62..0x65}`. `0x11`, `0x14`, `0x15` and `0x16` are
+written nowhere, and no register outside the 0x40..0x9d span is touched by the gate.
+
+Image: the kernel-then-payload entry published `payload_sha256`
+`7948ee64931cfbab38ebe2bf3812129509267fc3165771b5427d0c09d639f7ba` for a 218,103,808-byte
+`payload-request4.img` and `kernel_sha256`
+`295b8bb9157934458054d5299275ba43398c11f264afe101481db8562ccf33c2` for the kernel it linked, with
+`dby-pd=1` and `dby-battery=2` on the 55-argument line. The embedded kernel's own hash differs from the
+built one (`payload_kernel_sha256 93f9837e…`), which is the host-to-host non-reproducibility this record
+already documents and not a different input. The report still says `hardware_tested: false`.
+
+### I7. Seven assumptions, and what each one would change
+
+| # | assumption | what a wrong answer changes |
+| --- | --- | --- |
+| 1 | The PHY answers a received frame with GoodCRC in hardware | This file builds only types 7 and 2 and never one; if software must send it, a compliant source retransmits and finally hard-resets. The fallback is one control frame (type 1, `TX_SIZE 0x01`) and needs no new write address. |
+| 2 | `0x18` is `INT_LATCHED_STS` and the eight bit names match the hardware | The `lat=` decode is an inference from the DT interrupt order; a wrong name misreads which side of the link failed. |
+| 3 | Reading `0x4B` may consume the token it reports | The one `0x4A` read after the polls exists only to separate "the block latched something and the read ate it" from "nothing arrived", and neither history has been seen. |
+| 4 | `RX_STATUS[2:0]` reports a Hard Reset as a non-SOP frame type | If it does not, a reset would be parsed as a message header and could be answered with a Request. |
+| 5 | The block accepts `TX_SIZE 0x05` with its object at `0x62..0x65` | A block that wanted a burst store or another size would put a malformed Request on the wire while both stores still answered DONE. |
+| 6 | The answer fits `tSenderResponse` 24-30 ms: 13+N transactions plus the 3 ms settle | Four fixed take stores plus N frame bytes plus nine Request stores is arithmetic; one SPMI transaction's real duration has never been measured on this board. |
+| 7 | The source re-announces caps inside the tail's 2 s wait after a hard reset | If it does not, the tail asks once, and where that ask lands against the source's own timer is unmeasured. |
+
+### I8. What only the tablet can answer
+
+No row of this round has ever been printed: `pdphyrq`, `pd src-cap`, `pd chose`, `pd request sent` and
+`pd ps-rdy` are format strings in a compiled object and in one payload, and the report still says
+`hardware_tested: false`. The first boot that runs this code answers, in this order: whether the latched
+bits say the front end heard anything (with `msg-tx` set and an `Accept`, a real PD source answered the
+Request); whether the three `Get_Source_Cap`s are answered at all
+(`pdphy tx no-answer attempts=3 ack=0x00 status=0x00` says they are not); whether a hot-plug inside sixty
+seconds produces a frame; and whether the exchange ends in `pd ps-rdy ... contract=9000mV/1500mA`. A
+`lat=0x00` after a hot-plug says nothing until assumption 2 is tested. Nothing in this section authorises
+a flash; I4 does, and it says not yet.
