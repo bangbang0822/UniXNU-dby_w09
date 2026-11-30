@@ -78,7 +78,11 @@
 //   kPdTxAttempts = 3 times, message id 0, 1 and 2, and takes whatever the source answers, including a
 //   re-send during a ten-second tail. Nothing follows the last copy: no Request, no Soft_Reset, no
 //   Hard_Reset, no data object is ever written, and 0x62 (the first data-object byte) is never touched.
-//   Absent or 0, that window is not written at all and the boot reads exactly like the 2026-11-30 probe.
+//   After that last copy it reads the Type-C port's own state once - VBUS, CC attach, the Rp the source
+//   advertises, the attach state machine and the legacy-cable bits, every one of them a status byte that
+//   driver tree only ever reads - because a port with no PD engine behind it and a PD source that will
+//   not answer look identical from the PHY's side. Absent or 0, that window is not written at all and
+//   the boot reads exactly like the 2026-11-30 probe.
 //   The cost is not free and is not deferred: this file's two one-shots run synchronously inside
 //   bsd_autoconf() (see pdphyGetSourceCap()'s doc comment), so a boot with this gate reaches userland
 //   roughly 15 s later than one without it.
@@ -238,6 +242,64 @@ constexpr uint32_t kPpidMisc = (kPmicUsid << 8) | 0x16u;      // 0x216 MISC (AIC
 constexpr uint32_t kPpidTypec = (kPmicUsid << 8) | 0x15u;     // 0x215 TYPEC (read only)
 constexpr uint8_t kAdTypecSnkStatus = 0x06u;
 constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h:354
+
+// ---- the port's own state, read-only (the dby-pd=1 row) --------------------------------------------
+//
+// Why these bytes and no others. Two boots in a row stored three Get_Source_Cap frames and read back
+// `ack=0x00 status=0x00`, and the one-shot 0x4A read on that path returned 0x00, which removed the last
+// instrumented explanation of the silence. What no row carries is the PORT: a Type-C socket that
+// presents +5 V and an Rp but has no PD policy engine behind it - a laptop's USB-C port, a 5 V-only
+// adapter - is a legal BC1.2 source and never sends Source_Capabilities, and nothing read above can
+// tell that apart from a PD source that is refusing to answer. These bytes are that question, and they
+// are all status: smblib_dump_registers() prints 0x1506..0x151B as "TYPEC Status" and 0x1542..0x1572 as
+// "TYPEC Config" (smb5-lib.c:3832-3836), and every write this driver makes in the block is on the
+// Config half - TYPE_C_MODE_CFG_REG 0x44 (:6880, :9513-9529, :11307), TYPE_C_VCONN_CONTROL_REG 0x46
+// (:2296-2314), CCOUT/SBU/CRUDE_SENSOR/DEBOUNCE/EXIT_STATE. Each read below is a plain smblib_read():
+//   0x06 TYPE_C_SNK_STATUS_REG           smblib_get_prop_ufp_mode() smb5-lib.c:6011-6016
+//   0x09 TYPE_C_STATE_MACHINE_STATUS_REG typec_attach_detach_irq_handler() :10032-10039
+//   0x0B TYPE_C_MISC_STATUS_REG          smblib_get_prop_typec_mode() :6096-6102, the same handler
+//                                        :10044-10049, and the orientation getter :5978-5986
+//   0x0D LEGACY_CABLE_STATUS_REG         typec_src_insertion() :9461-9468 and, on every call,
+//                                        smblib_get_charge_current() :7316-7321 (a power-supply getter)
+// None of the four is read-clear on that evidence: the driver re-reads the attach and misc bytes on
+// every attach event and the legacy byte on every property read, which is only sound for bytes a read
+// leaves where they were. 0x08 TYPE_C_SRC_STATUS_REG is the DFP mirror of 0x06 and is not read - on a
+// cable in this port the vendor only consults it to name what was plugged into a powered port.
+//
+// Bits, from smb5-reg.h in the lineage-20 revision of this driver (fetched 2026-12-01; the Huawei
+// tree's copy carries the same macros at other lines):
+//   0x06 DETECTED_SRC_TYPE_MASK GENMASK(6,0) :348. The decode is one-hot, the switch
+//        smblib_get_prop_ufp_mode() runs (:6018-6033): SNK_RP_STD_BIT BIT(3) :353 = Rp default USB,
+//        SNK_RP_1P5_BIT BIT(2) :354 = 1.5 A, SNK_RP_3P0_BIT BIT(1) :355 = 3 A, SNK_RP_SHORT_BIT BIT(0)
+//        :356 = a non-compliant source, and SNK_DAM_500MA/1500MA/3000MA BIT(6..4) :350-352 = the
+//        debug-accessory currents the same switch reports as "default".
+//   0x09 TYPEC_ATTACH_DETACH_STATE_BIT BIT(5) :371, the state machine's own "attached" - the bit
+//        typec_attach_detach_irq_handler() branches on. Bits 3:0 are its state number; the only value
+//        this header names is TYPEC_ATTACHWAIT_SRC 0x05 :372, so they are printed, not decoded.
+//   0x0B CC_ATTACHED_BIT BIT(0) :380, CC_ORIENTATION_BIT BIT(1) :379, SNK_SRC_MODE_BIT BIT(6) :376
+//        (set = the port is a source/DFP, clear = a sink/UFP), TYPEC_VBUS_ERROR_STATUS_BIT BIT(4) :377.
+//   0x0D TYPEC_LEGACY_CABLE_STATUS_BIT BIT(1) :383, TYPEC_NONCOMP_LEGACY_CABLE_STATUS_BIT BIT(0) :384.
+//        This is the pair PD hangs on in the vendor's own path: typec_src_insertion() sets
+//        chg->ok_to_pd = false for a legacy cable (:9468-9473) and the PD policy engine is gated on
+//        ok_to_pd (:6357), so a legacy cable cannot reach a PD contract at all.
+//
+// Three things are deliberately NOT read here. 0x48/0x4A/0x4B and the FIFO belong to the PD PHY window
+// above; its stage B/C poll owns them, and 0x4B in particular is not touched because whether reading it
+// consumes a token is still unmeasured - a read here would race the poll that follows. The TYPEC block's
+// own interrupt bytes (0x1510 INT_RT_STS, 0x1512 INT_SET, 0x1513 INT_CLEAR) are not read: the driver
+// consumes them only as edge-triggered interrupts (qpnp-smb5.c:4607-4633 names all eight), their level
+// semantics for "VBUS present" are documented nowhere in this tree, and VBUS presence has a byte that
+// IS documented - USBIN_PLUGIN_RT_STS_BIT, which this file already reads every cycle. 0x44 TYPE_C_MODE_CFG
+// is a command register (the role switch) and is out of bounds twice over.
+constexpr uint8_t kAdTypecStateMachine = 0x09u;   // TYPE_C_STATE_MACHINE_STATUS_REG
+constexpr uint8_t kAdTypecMiscStatus = 0x0Bu;     // TYPE_C_MISC_STATUS_REG
+constexpr uint8_t kAdTypecLegacyCable = 0x0Du;    // LEGACY_CABLE_STATUS_REG
+constexpr unsigned kTypecAttachDetachBit = 5u, kTypecSnkSrcModeBit = 6u;
+constexpr unsigned kTypecCcOrientationBit = 1u, kTypecCcAttachedBit = 0u;
+constexpr unsigned kTypecLegacyCableBit = 1u, kTypecNonCompliantCableBit = 0u;
+constexpr uint8_t kTypecDetectedSrcMask = 0x7Fu;
+constexpr uint8_t kTypecRpStd = 0x08u, kTypecRp1p5 = 0x04u, kTypecRp3p0 = 0x02u, kTypecRpShort = 0x01u;
+constexpr uint8_t kTypecDam500 = 0x40u, kTypecDam1500 = 0x20u, kTypecDam3000 = 0x10u;
 // The PD PHY. This unit's vendor DTBO carries it as its own node rather than as the second reg of
 // typec@1500: `qcom,usb-pdphy@1700 { compatible = "qcom,qpnp-pdphy"; reg = <0x1700 0x100>; }` with
 // its eight interrupts on peripheral 0x17 offsets 0x00..0x07, and the census below shows that
@@ -1550,6 +1612,107 @@ class DbyBattery : public IOPMPowerSource {
         if (rc != 0) kprintf("DbyBattery: pdphy tx abort stage=%d rc=%d\n", stage, rc);
     }
 
+    // ---- dby-pd=1, third row: what the port itself says --------------------------------------------
+    //
+    // The two stages above describe this file's PD attempt; they cannot say whether the far end was a PD
+    // source at all. That is the ambiguity the 2026-11-30/12-01 rows left: three stored frames, no token,
+    // `ack=0x00 status=0x00`, and one read of 0x4A after the polls that was also 0x00. A Type-C socket
+    // that presents +5 V and an Rp with no policy engine behind it - a laptop's USB-C port, a 5 V-only
+    // adapter - is a legal BC1.2 source and never sends Source_Capabilities, so it and a silent PD source
+    // produce exactly the same PHY rows. The port's own bytes separate them, and this is the only place
+    // they are read: once, after the frame stages, on the dby-pd path. Nothing is written here, nothing
+    // is polled, and no byte read here is in the TYPEC block's command half (see the constants note).
+    //
+    // The fields, and what an answer of -1 means:
+    //   vbus   USBIN INT_RT_STS bit 4 = USBIN_PLUGIN_RT_STS_BIT, the vendor's usb_present
+    //          (smblib_get_prop_usb_present(), smb5-lib.c:5479-5493). vbus=1 with cc=0 is the
+    //          legacy-cable shape; vbus=0 with cc=1 is a port whose Rp arrived but whose VBUS did not.
+    //   cc     TYPE_C_MISC_STATUS CC_ATTACHED_BIT (:380). 0 means the Type-C block saw no attach on
+    //          either CC pin, so there is no cooperation channel for a PD source to talk over.
+    //   att    the attach-detach state machine's own bit (:371), which is what the vendor's attach
+    //          handler branches on (:10039). It and cc are two views of one event, so a row where they
+    //          disagree is itself the finding.
+    //   rp     the Rp threshold measured on the sink side, decoded the way :6018-6033 decodes it: the
+    //          current the far end advertises before any PD negotiation - default USB, 1.5 A, 3 A, or a
+    //          non-compliant short. This is the field that says "a normal host port" without a PD frame.
+    //   ori    CC orientation, 1 or 2 while attached, 0 when not.
+    //   dfp    1 when the port is in source mode (:376), in which case this device is not a PD sink at
+    //          all and a Get_Source_Cap had nowhere to land.
+    //   legacy 1 when either legacy-cable bit is up (:383-384). The vendor's own typec_src_insertion()
+    //          clears ok_to_pd on that bit (:9468-9473) and the PD engine is gated on ok_to_pd (:6357),
+    //          so legacy=1 says no PD contract is possible on this cable whatever the far end can do.
+    //   type   the BC1.2 answer from APS-D in apsdName()'s vocabulary, the name the [charger] row uses,
+    //          so the two rows can be read side by side; "not-done" is the vendor's own pre-detection
+    //          state and "?" is a byte that did not answer.
+    // Every byte starts at 0xff, which is not a register value: it means this probe never got that byte,
+    // so an answered zero and an unanswered read never print the same token.
+    void pdPortStatus(Sample &s) {
+        uint8_t rt = 0xffu, snk = 0xffu, sm = 0xffu, misc = 0xffu, leg = 0xffu;
+        uint8_t apsd = 0xffu, res = 0xffu;
+        const unsigned before = s.txns;
+        const Why wRt = readByte(kPpidUsb, kAdIntRtSts, &rt, s);
+        const Why wSnk = readByte(kPpidTypec, kAdTypecSnkStatus, &snk, s);
+        const Why wSm = readByte(kPpidTypec, kAdTypecStateMachine, &sm, s);
+        const Why wMisc = readByte(kPpidTypec, kAdTypecMiscStatus, &misc, s);
+        const Why wLeg = readByte(kPpidTypec, kAdTypecLegacyCable, &leg, s);
+        const Why wApsd = readByte(kPpidUsb, kAdApsdStatus, &apsd, s);
+        // One transaction rather than two when the status byte did not answer: the result byte means
+        // nothing before APS-D says it is done (:564-567), and its Why would be the status byte's anyway.
+        const Why wRes = wApsd == kWhyOk ? readByte(kPpidUsb, kAdApsdResult, &res, s) : wApsd;
+
+        const int vbus = wRt == kWhyOk ? static_cast<int>((rt >> kUsbinPlugBit) & 0x01u) : -1;
+        const int cc = wMisc == kWhyOk ? static_cast<int>((misc >> kTypecCcAttachedBit) & 0x01u) : -1;
+        const int att = wSm == kWhyOk ? static_cast<int>((sm >> kTypecAttachDetachBit) & 0x01u) : -1;
+        const int dfp = wMisc == kWhyOk ? static_cast<int>((misc >> kTypecSnkSrcModeBit) & 0x01u) : -1;
+        const int ori = (wMisc == kWhyOk && cc == 1)
+            ? static_cast<int>(((misc >> kTypecCcOrientationBit) & 0x01u) + 1u) : 0;
+        const int legacy = wLeg == kWhyOk
+            ? static_cast<int>(((leg >> kTypecLegacyCableBit) & 0x01u) |
+                               ((leg >> kTypecNonCompliantCableBit) & 0x01u)) : -1;
+        const bool apsdKnown = wApsd == kWhyOk && wRes == kWhyOk;
+        const char *type = apsdKnown ? apsdName(apsd, static_cast<uint8_t>(res & kApsdResultMask)) : "?";
+        const char *rp = wSnk == kWhyOk ? typecRpName(snk) : "?";
+
+        kprintf("DbyBattery: pd typec vbus=%d cc=%d att=%d rp=%s ori=%d dfp=%d legacy=%d type=%s\n",
+              vbus, cc, att, rp, ori, dfp, legacy, type);
+        kprintf("DbyBattery: pd typec raw");
+        printRegByte(" rt", rt, wRt);
+        printRegByte(" snk", snk, wSnk);
+        printRegByte(" sm", sm, wSm);
+        printRegByte(" misc", misc, wMisc);
+        printRegByte(" leg", leg, wLeg);
+        printRegByte(" apsd", apsd, wApsd);
+        printRegByte(" res", res, wRes);
+        kprintf(" reads=%u\n", s.txns - before);
+    }
+
+    // One byte on the raw row: 0xNN when the transaction answered, -1(why=N) when it did not. The two
+    // are different facts and the row must not let them share a token: 0 is a real register value here
+    // (CC_ATTACHED clear, an Rp of none), while the Why names which failure it was instead - 1 no APID,
+    // 2 no DONE, 5 the arbiter's error bit, 6 no observer window at all.
+    void printRegByte(const char *name, uint8_t value, Why w) {
+        if (w == kWhyOk) kprintf("%s=0x%02x", name, static_cast<unsigned>(value));
+        else kprintf("%s=-1(why=%d)", name, static_cast<int>(w));
+    }
+
+    // The detected-source decode smblib_get_prop_ufp_mode() performs (smb5-lib.c:6018-6033): the masked
+    // byte is compared against one bit at a time, because the block reports the Rp threshold one-hot.
+    // "none" is a zero mask - the byte answered and the port measured no source - and "other" is a value
+    // none of the seven vendor names takes, which is a decode this file will not invent a meaning for.
+    const char *typecRpName(uint8_t snk) {
+        switch (snk & kTypecDetectedSrcMask) {
+            case kTypecRpStd: return "default";     // SNK_RP_STD_BIT :353, Rp default USB (500/900 mA)
+            case kTypecRp1p5: return "1p5a";        // SNK_RP_1P5_BIT :354
+            case kTypecRp3p0: return "3a";          // SNK_RP_3P0_BIT :355
+            case kTypecRpShort: return "short";     // SNK_RP_SHORT_BIT :356, non-compliant source
+            case kTypecDam500: return "dam500";     // SNK_DAM_500MA_BIT :350, debug accessory
+            case kTypecDam1500: return "dam1500";   // SNK_DAM_1500MA_BIT :351
+            case kTypecDam3000: return "dam3000";   // SNK_DAM_3000MA_BIT :352
+            default: break;
+        }
+        return (snk & kTypecDetectedSrcMask) == 0u ? "none" : "other";
+    }
+
     // One byte of the PD PHY's preconditions: read it, and when the masked bits are not already the
     // wanted ones, store the whole byte (the bits outside `mask` stay as the block left them) and read
     // it back. 0 = the byte agrees, 10+Why = a read did not answer, 20+writeByte()'s rc = the store did
@@ -2371,6 +2534,10 @@ public:
             Sample watch = {};
             pdphyListen(watch);
             pdphyGetSourceCap(watch);
+            // After the frame stages, not before them: the row then describes the port this file has
+            // just asked, so a port that changed state under the attempt is visible, and the two PD rows
+            // above are read against the state they actually left. One row per boot, read-only.
+            pdPortStatus(watch);
         }
         timer->setTimeoutMS(kFirstMs);
         // After the first full cycle, so the first publish is still the one that carries the gauge.
