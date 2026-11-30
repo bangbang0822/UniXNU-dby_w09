@@ -591,3 +591,54 @@ Recorded because it is the boot the reading came from, and because none of it is
 - `DbyBattery: tier=2 writes=1` — this boot ran the `dby-battery=2` write tier, so the ICL write path was
   enabled even though the probe's own accesses are reads. The capture is therefore **not** a write-free
   boot, and it is not offered as evidence about a PMIC that was never written.
+
+## Capturing the CDC console, and how it fails
+
+This section is capture discipline, not a port result. A round of payload attempts was lost to the host side of the
+console rather than to the image, and the same three mistakes are available to whoever reads this next. Nothing
+below changes code, the baseline or a boot argument; every claim is something this round observed, with the files
+named.
+
+### C1. The console is reachable, but only near the start of a boot
+
+The payload this document already identifies (`dee18f75…`) produced **3,967,517 bytes** in
+`C:\Users\BangBang\Desktop\dby-w09-tools\boot-com3-060153.log`, opened after the port appeared and read to the end.
+That file carries `DbyBattery: usid2map=`, `DbyBattery: arb=`, `DbyBattery: published` and `[charger]` rows.
+
+The following payload (`870f1937…`) went through the same procedure and produced **0 bytes**, three times:
+`pdenable-145712.log`, `pdenable2-150311.log` and `pd3-150416.log` are all empty even though `1209:316D` was
+enumerated the whole time. The difference between the two rounds is not the device and not the payload: it is when
+the port was opened, and whether the handle was still attached to a live CDC interface.
+
+### C2. Repeated close/open kills the device-side CDC
+
+After several `SerialPort.Open()` / `Close()` cycles, `Open()` begins failing with the Windows error
+"A device attached to the system is not functioning.". The port is still in
+`HKLM:\HARDWARE\DEVICEMAP\SERIALCOMM` and `VID_1209&PID_316D` is still in the device list, but the interface can no
+longer be opened.
+
+The only recovery is USB re-enumeration, which means a device restart or a cable replug. That re-enumeration also
+ends the boot whose rows were being captured, so that boot's kprintf is gone permanently.
+
+### C3. What the capture misses cannot be replayed
+
+`pdphy enable …` is kprintf: it travels through the `_cnputs` tee into the CDC and is not written to the SHLOG
+window. `sheng-log-replay=1` replays only the window rows SHLOG holds, so a replay cannot reconstruct a kprintf. To
+see that row again the device has to boot again.
+
+### C4. A handle opened across the UEFI→XNU re-enumeration reads nothing
+
+If the listener opens the port the moment it appears, that open can belong to UEFI's enumeration. XNU then
+re-enumerates USB and the old handle reads 0 bytes from that point on without ever raising an error: the process is
+still running and the log file stays at 0 bytes. That is the shape of the three empty captures in C1.
+
+### C5. The discipline this leaves
+
+1. Open once and read to the end of the boot; never `Close()` and `Open()` during a capture.
+2. The listener must be in place before the boot it is meant to record. Re-enumeration is handled by watching for
+   the port to disappear and discarding the handle, not by closing it on purpose.
+3. If the port produces no bytes 3-5 seconds after it appears, treat the handle as an enumeration-crossing one,
+   discard it and wait for the new port instead of continuing to read.
+4. One attempt per boot. A failed capture is retried by restarting the device, never inside the same boot.
+5. A failed capture damages nothing: after every one of these attempts the device still booted normally, and
+   `fastboot` and the images were unaffected.
