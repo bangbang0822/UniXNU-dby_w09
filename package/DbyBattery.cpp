@@ -23,13 +23,16 @@
 //   pm8150b.dtsi:11-13). So this file keeps the official class, the official stats ABI and the official
 //   property set, and changes only the bus underneath them.
 //
-// READ-ONLY BY CONSTRUCTION
-//   Every 32-bit word this file writes to hardware is an observer command word carrying a READ opcode
-//   (kOpForms). It never maps the arbiter's write-channel window (`chnls` 0x0c600000 + 0x2000000,
-//   which neither this file nor package/DbyTouch/DbyTouch.cpp maps), never writes a PMIC configuration
-//   register, reads the charger's enable bit without ever writing it, and never touches SMB5's
-//   bark/bite watchdog. Whether the cell is being charged, and how hard, stays the firmware's
-//   decision; nothing here can start, stop or bias it.
+// READ-ONLY UNLESS A GATE SAYS OTHERWISE
+//   With every gate absent, the only words this file writes to hardware are observer command words
+//   carrying a READ opcode (kOpForms), no request channel is mapped, and the charger's enable bit is
+//   read without ever being written. Two gates are the whole exception, each narrow and each listed at
+//   the constants it uses: `dby-battery=2` writes the SMB5 input-current block, and `dby-pd=1` opens
+//   the PD PHY, watches its receiver, and (owner authorisation 2026-11-30) sends exactly ONE
+//   Get_Source_Cap so this board's source has something to answer. That frame is a control message with
+//   no data objects and nothing follows it - no Request, no Soft_Reset, no Hard_Reset - so the port
+//   contract cannot move. SMB5's bark/bite watchdog is never touched, and whether the cell is being
+//   charged, and how hard, stays the firmware's decision; nothing here can start, stop or bias it.
 //
 // NO NUMBER IS INVENTED
 //   A field that did not answer is absent from the published dictionary and -1 in
@@ -66,12 +69,14 @@
 //   argument for the byte count.
 //
 //   `dby-pd=1` is a second gate, parsed separately and deliberately narrower than the tier above, and
-//   it is the only thing in this file that enables the PD PHY (USID 2 peripheral 0x17, window 0x1700).
-//   It writes EN_CONTROL 0x46 twice in the vendor's own pd_phy_open() order - clear CONTROL_ENABLE,
-//   then set it - reads the byte back after each write, and then only polls RX_ACKNOWLEDGE 0x4B for a
-//   waiting token. No TX register is written (0x42, 0x44, 0x60, 0x62), so no PD message is ever sent,
-//   and MSG_CONFIG 0x40 is never rewritten, so the PD 2.0 sink configuration the firmware left stands.
-//   Absent or 0, that window is not written at all and the boot reads exactly like the 2026-11-30 probe.
+//   it is the only thing in this file that writes the PD PHY (USID 2 peripheral 0x17, window 0x1700).
+//   It opens the block in the vendor's own pd_phy_open() order - EN_CONTROL 0x46 cleared then set,
+//   FRAME_FILTER 0x4C = 0x21, the receive buffer released with 0x4B = 0 - polls RX_ACKNOWLEDGE 0x4B for
+//   a waiting token, and then sends ONE Get_Source_Cap (a control frame, no data objects) and takes
+//   whatever the source answers, including a re-send during a ten-second tail. Nothing follows that
+//   frame: no Request, no Soft_Reset, no Hard_Reset, no data object is ever written, and 0x62 (the
+//   first data-object byte) is never touched. Absent or 0, that window is not written at all and the
+//   boot reads exactly like the 2026-11-30 probe.
 //
 // WHERE THE RESULT IS VISIBLE
 //   native_battery_stats[16], the official ABI, is what powerd and the IORegistry consumers read.
@@ -242,33 +247,56 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 // message interrupts, and 0x60/0x62/0x80 are the FIFO window whose reads can move a pointer. None of
 // those are touched by the probe.
 //
-// `dby-pd=1` (owner authorisation 2026-11-30) widens that list to the vendor open sequence, and the
-// list below is the complete set of bytes this file may ever touch in this window:
-//   read  0x40 MSG_CONFIG       the census only; never written, so the role bits stay the firmware's.
-//   read  0x44 TX_CONTROL       the census only; never written.
+// `dby-pd=1` (owner authorisation 2026-11-30) widens that list in two stages - the vendor open
+// sequence, then one Get_Source_Cap - and the list below is the complete set of bytes this file may
+// ever touch in this window:
+//   read  0x40 MSG_CONFIG       by the census, and again before the transmit stage rewrites it.
+//   write 0x40 MSG_CONFIG       dby-pd=1 only, one value and only when bits 3:0 are not already
+//                               0b0001: the byte with bits 3:0 replaced by 0b0001 (spec revision 1 =
+//                               PD 2.0 in bits 1:0, power-role bit 2 and data-role bit 3 clear = sink).
+//                               Written as a read-modify-write so bits 7:4 keep the firmware's values.
+//   read  0x44 TX_CONTROL       by the census only; the transmit stage writes it without reading it
+//                               back, because the vendor driver uses a read there as a delay rather
+//                               than as a value and the store's verdict is the arbiter's DONE.
+//   write 0x44 TX_CONTROL       dby-pd=1 only, two values: 0 (quiesce the transmitter) and the one
+//                               frame control this file ever asks for.
 //   read  0x46 EN_CONTROL       before the enable, and after each of the two stores.
 //   write 0x46 EN_CONTROL       dby-pd=1 only, two store values and no others: the byte with
 //                               CONTROL_ENABLE cleared (the driver's `0x46 = 0` step, kept as a
 //                               read-modify-write because the other seven bits are not ours to name),
 //                               then the same byte with bit 0 set (CONTROL_ENABLE).
-//   read  0x4B RX_ACKNOWLEDGE   dby-pd=1 only, bit 0 = RX_BUFFER_TOKEN, "a message is waiting". The
-//                               driver CONSUMES the token by writing 0 after it has taken the message;
-//                               this file polls it, and writes it exactly once, with 0, before the poll
-//                               so the buffer starts out owned by the block rather than by software.
-//   read  0x4C FRAME_FILTER     dby-pd=1 only, before the write, so the original receiver policy is on
-//                               the summary row.
+//   write 0x42 TX_SIZE          dby-pd=1 only, one value 0x01 = header (2 bytes) + data objects (0) - 1.
+//                               A control message has no payload, so this is its whole size.
+//   write 0x60/0x61 TX_HEADER   dby-pd=1 only, the two header bytes of that frame. 0x62 - the byte
+//                               after them, and the first data-object byte - is never written, which is
+//                               the same statement as "no data object is ever sent".
+//   read  0x48 RX_SIZE          only after 0x4B says a frame is latched, and only to learn how many
+//   read  0x4A RX_STATUS        FIFO bytes to take and what the block thought of the frame. Outside
+//                               that they mean nothing, which is why the census never reads them.
+//   read  0x4B RX_ACKNOWLEDGE   bit 0 = RX_BUFFER_TOKEN, "a message is waiting". The driver CONSUMES
+//                               the token by writing 0 after it has taken the message.
+//   write 0x4B RX_ACKNOWLEDGE   0x00 only, and only after the frame (or a stale one) has been taken.
+//   read  0x4C FRAME_FILTER     before the write, so the original receiver policy is on the row.
 //   write 0x4C FRAME_FILTER     dby-pd=1 only, one value: 0x21 = EN_SOP | EN_HARD_RESET, the vendor
 //                               sink open's own filter. The bits are enables, so a clear one DROPS that
 //                               frame type - and every Source_Capabilities a sink is sent is SOP.
-// Everything else is out of bounds by construction. 0x42 TX_SIZE, 0x44 TX_CONTROL and 0x60/0x62
-// TX_BUFFER_HDR are the transmit side: a byte written there is a PD message on CC, and this file has no
-// negotiation to send. 0x48 RX_SIZE and 0x4A RX_STATUS only mean something inside the message
-// interrupts, which this service does not own. 0x4E BIST stays untouched. 0x80 RX_BUFFER is the FIFO
-// body and reading it moves the read pointer, i.e. it would destroy the very message the token poll is
-// waiting for.
+//   read  0x80..0x9d RX_BUFFER  the FIFO body, at most 30 bytes, and only for a frame whose token was
+//                               taken above. Reading it moves the read pointer, so it is read once per
+//                               token, never by the census, and never from a larger size than 30.
+// Everything else is out of bounds by construction. 0x62 is the third header byte and the first data
+// object, which this file never writes. 0x4E BIST stays untouched, and no register outside the
+// 0x40..0x9d span above is read or written by any gate. None of the four transmit bytes is read back
+// after its store: the vendor driver's send path only writes them, a read of the FIFO header has no
+// documented effect, the store's own verdict is the arbiter's DONE status (which writeByte returns),
+// and the frame's verdict is the answer row - no answer means the frame did not leave or was not
+// understood, and the two cannot be told apart from this side in either case.
 constexpr uint32_t kPpidPdphy = (kPmicUsid << 8) | 0x17u;    // 0x217 PD PHY
-constexpr uint8_t kAdPdMsgConfig = 0x40u, kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
+constexpr uint8_t kAdPdMsgConfig = 0x40u, kAdPdTxSize = 0x42u;
+constexpr uint8_t kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
+constexpr uint8_t kAdPdRxSize = 0x48u, kAdPdRxStatus = 0x4Au;
 constexpr uint8_t kAdPdRxAcknowledge = 0x4Bu, kAdPdFrameFilter = 0x4Cu;
+constexpr uint8_t kAdPdTxBufferHdr = 0x60u, kAdPdTxBufferHdrHi = 0x61u;
+constexpr uint8_t kAdPdRxBuffer = 0x80u;
 constexpr uint8_t kPdEnControlEnableBit = 0u, kPdRxBufferTokenBit = 0u;
 // FRAME_FILTER bit0 EN_SOP, bit5 EN_HARD_RESET (usbpd.h:52-55, the same two bits in the downstream and
 // the upstream driver): set means "receive this frame type", clear means "filter it out". 0x21 is what
@@ -276,8 +304,28 @@ constexpr uint8_t kPdEnControlEnableBit = 0u, kPdRxBufferTokenBit = 0u;
 constexpr uint8_t kPdFrameFilterSopBit = 0u, kPdFrameFilterHardResetBit = 5u;
 constexpr uint8_t kPdFrameFilterSinkValue =
     static_cast<uint8_t>((1u << kPdFrameFilterSopBit) | (1u << kPdFrameFilterHardResetBit));
-// What dby-pd=1 buys: 32 polls of the token at 100 ms apart, so 3.2 s at most, once per boot.
+// MSG_CONFIG bits 3:0 as the transmit stage requires them, quoted from the same field the census note
+// names: revision 1 (PD 2.0) in bits 1:0, power-role bit 2 clear (sink), data-role bit 3 clear (UFP).
+constexpr uint8_t kPdMsgConfigSinkValue = 0x01u;
+// The one frame this file sends, spelled from the same field names the header comment of the stage
+// uses: Get_Source_Cap is message type 7, the frame is SOP with frame type 0, and the header's low byte
+// is the type in bits 4:0 with the revision in bits 7:6 (0x47). TX_SIZE for header(2) + data(0) is 1-1
+// = 0, plus the "minus one" encoding = 1. TX_CONTROL is frame type 0 in bits 3:2, SEND_MSG in bit 0 and
+// retry 3 in bits 7:5 = 0x61. The message id is the attempt number in header bits 11:9, i.e. bits 3:1
+// of the second header byte.
+constexpr uint8_t kPdMsgTypeGetSourceCap = 7u, kPdSpecRev2 = 0x01u;
+constexpr uint8_t kPdTxSizeHeaderOnly = 0x01u;
+constexpr uint8_t kPdTxControlSend = static_cast<uint8_t>((3u << 5) | 0x01u);
+// The polls. pdphyListen() watches for 32 * 100 ms = 3.2 s; the frame is attempted three times with 50
+// token polls of 10 ms and 20 ms of space between attempts, and the tail watches for 100 * 100 ms =
+// 10 s. Every poll is one read of 0x4B, so a silent source costs reads, not transactions elsewhere.
 constexpr unsigned kPdWatchPolls = 32u, kPdWatchMs = 100u;
+constexpr unsigned kPdTxAttempts = 3u, kPdTxPolls = 50u, kPdTxPollMs = 10u;
+constexpr unsigned kPdTxSettleMs = 3u, kPdTxGapMs = 20u;
+constexpr unsigned kPdLatePolls = 100u, kPdLateMs = 100u;
+// The FIFO read bound. 30 bytes is 0x80 + 29 = 0x9d, the last address this file may read in the
+// window, and also the longest hex string a 64-byte stack buffer can carry (60 characters + NUL).
+constexpr unsigned kPdMaxRxBytes = 30u;
 
 // Register addresses inside those blocks, each the vendor macro with its block base folded in.
 // MSOC and its copy: fg-util.c:859-910, where the vendor refuses a disagreeing pair. VBAT and VBAT_CP:
@@ -595,10 +643,11 @@ class DbyBattery : public IOPMPowerSource {
     bool rwTried = false;
     IOMemoryMap *rwMapUsb = nullptr, *rwMapMisc = nullptr, *rwMapPdphy = nullptr;
     volatile uint32_t *rwUsb = nullptr, *rwMisc = nullptr, *rwPdphy = nullptr;
-    // dby-pd: parsed in startService(), consumed by pdphyListen() exactly once and never again. Two
-    // flags rather than one because "the gate is open" and "the one-shot has already run" are different
-    // facts to a reader, and the second is what keeps a retried startService() from toggling 0x46 twice.
-    bool pdListen = false, pdWatched = false;
+    // dby-pd: parsed in startService(), consumed by pdphyListen() and then pdphyGetSourceCap(), each
+    // exactly once and never again. Three flags rather than one because "the gate is open", "the open
+    // has already run" and "the one frame has already been sent" are different facts to a reader, and
+    // the last two keep a retried startService() from toggling 0x46 twice or sending a second frame.
+    bool pdListen = false, pdWatched = false, pdTxRan = false;
     // Per-APID write owner, from the ownership table census() already reads: 0xff when the table did
     // not answer. spmi-pmic-arb.c will not issue a write on a channel this EE does not own (:1007-
     // 1011) and neither will this file.
@@ -1141,7 +1190,7 @@ class DbyBattery : public IOPMPowerSource {
         return rwUsb;
     }
 
-    // ---- dby-pd=1: enable the PD PHY and watch it, without ever sending a frame --------------------
+    // ---- dby-pd=1, stage one: open the PD PHY and watch it, without sending a frame ----------------
     //
     // Why this cannot change the charging contract, which is the first question the write deserves.
     // Enabling the sink PHY only lets the block RECEIVE. In USB-PD the source states its capabilities
@@ -1149,7 +1198,8 @@ class DbyBattery : public IOPMPowerSource {
     // with a Request, which the source confirms with Accept and then PS_RDY. A sink that never sends a
     // Request leaves the source at its default 5 V contract, so a firmware-set VBUS is untouched by
     // this function: no transmit register is written here (TX_SIZE 0x42, TX_CONTROL 0x44,
-    // TX_BUFFER_HDR 0x60/0x62), and RX_ACKNOWLEDGE 0x4B is written once, with 0.
+    // TX_BUFFER_HDR 0x60/0x62), and RX_ACKNOWLEDGE 0x4B is written once, with 0. The one frame this
+    // file ever sends is pdphyGetSourceCap()'s, and it runs after this function has opened the block.
     //
     // The open sequence is now the vendor's own, in its order (qpnp-pdphy.c:391-406): 0x46 cleared,
     // 0x46 CONTROL_ENABLE set, 0x4C = 0x21, 0x4B = 0. The two 0x46 stores are the enable. 0x4C
@@ -1161,9 +1211,10 @@ class DbyBattery : public IOPMPowerSource {
     // accept a frame, which is the hypothesis this write tests. The original filter value is read
     // first and printed, so the row can tell the two histories apart: filter=0x00 means the filter was
     // closed and this write is the fix; filter=0x21 means it was already open and the silence belongs
-    // to the source or to the CC path instead. 0x40 MSG_CONFIG is still not rewritten (it already
-    // holds this unit's PD 2.0 sink role), and 0x4E BIST, 0x48 RX_SIZE, 0x4A RX_STATUS and 0x80
-    // RX_BUFFER stay untouched.
+    // to the source or to the CC path instead. 0x40 MSG_CONFIG is not rewritten by this function (it
+    // already holds this unit's PD 2.0 sink role), and 0x4E BIST, 0x48 RX_SIZE, 0x4A RX_STATUS and
+    // 0x80 RX_BUFFER stay untouched here; the transmit stage below is the only thing that reads those
+    // three, and only after 0x4B says a frame is latched.
     //
     // 0x4B = 0 is the only acknowledge this file writes, and it writes only 0. The byte says who owns
     // the receive buffer: 0 hands it back to the hardware, so the next frame can be latched, while a
@@ -1298,6 +1349,239 @@ class DbyBattery : public IOPMPowerSource {
         kprintf("DbyBattery: pdphy enable cur=0x%02x now=0x%02x filter=0x%02x fset=0x%02x token=%d polls=%u\n",
               static_cast<unsigned>(cur), static_cast<unsigned>(now), static_cast<unsigned>(filter),
               static_cast<unsigned>(fset), token, polls);
+    }
+
+    // ---- dby-pd=1, second stage: one Get_Source_Cap, and the answer ----------------------------------
+    //
+    // What this sends, and why it cannot move the contract. Get_Source_Cap is a control message of the
+    // sink's policy engine: it asks the source to repeat the Source_Capabilities it already sent when
+    // the port attached. It carries no data object and nothing this file sends follows it, so the source
+    // answers one GoodCRC and one Source_Capabilities and its port stays on the contract it already had.
+    // Request, Soft_Reset and Hard_Reset are the messages that can change that contract and none of the
+    // three is built here; 0x62, the byte after the two header bytes and the first data-object byte, is
+    // never written, which is the same statement as "this file has no data object to send".
+    //
+    // Stage A is the block's own preconditions, each read first and read back after the store:
+    //   0x40 MSG_CONFIG     bits 3:0 = 0b0001: revision 1 (PD 2.0) in bits 1:0, power-role bit 2 and
+    //                       data-role bit 3 clear. Written only when the byte disagrees, and only in
+    //                       those four bits.
+    //   0x46 EN_CONTROL     bit 0 CONTROL_ENABLE. pdphyListen() has already put it up; this checks it
+    //                       rather than assuming, because a disabled block cannot answer.
+    //   0x4C FRAME_FILTER   0x21 = EN_SOP | EN_HARD_RESET, again pdphyListen()'s write, verified here
+    //                       because a closed SOP filter makes the poll below meaningless.
+    //   0x4B RX_ACKNOWLEDGE a token still set here is a frame latched before this stage's own. It is
+    //                       taken, printed on its own rx-resid row (the source's capabilities may
+    //                       already be in it) and released with 0, so the poll cannot mistake it for an
+    //                       answer to a frame this stage did not send.
+    //
+    // Stage B is the frame, at most kPdTxAttempts times:
+    //   header 0x60 = 0x47 = type 7 in bits 4:0 | revision 0b01 in bits 7:6
+    //   header 0x61 = (msgid << 1) & 0x0e, the message id in header bits 11:9
+    //   TX_SIZE 0x42 = 0x01 = header (2 bytes) + data objects (0) - 1
+    //   TX_CONTROL 0x44 = 0, a settle, then SOP/SEND_MSG/retry-3 (frame type 0 in bits 3:2, SEND_MSG
+    //   bit 0, retry 3 in bits 7:5). The 0-then-send pair and the delay between them are the vendor
+    //   driver's own shape around that register; the 3 ms is its settle and nothing here measures it.
+    // The message id is the attempt number 0, 1, 2 rather than a counter this file owns: nothing here
+    // has sent a frame before, so the first three ids are what the block's own counter would have said
+    // at attach, and a source that did not answer attempt n still accepts n+1.
+    //
+    // A token is the answer: RX_SIZE 0x48, RX_STATUS 0x4A, at most kPdMaxRxBytes of RX_BUFFER 0x80,
+    // then 0x4B = 0 to hand the buffer back. The FIFO bound is a constant, so a size byte that
+    // disagrees with the block's state cannot walk the read past 0x9d.
+    //
+    // Stage C is ten seconds of passive listening after the frame, whatever stage B said. The usual
+    // answer to an unexpected control frame is for the source to re-attach and send its capabilities
+    // again unprompted, and that frame arrives after stage B has stopped polling; it is taken the same
+    // way and printed on its own rx-late row, so the two messages cannot be confused.
+    //
+    // Failure is a row, not a guess. 1..4 name the four stage-A bytes, 5..7 the three stores of the
+    // frame, 8 the answer poll and 9 the take; rc is 10+Why for a read, 20+writeByte()'s rc for a store,
+    // and 30 for a read-back that disagreed with what was just written. The three stage-A bytes are read
+    // back and their values are on the row; the four transmit bytes are not, for the reason the constant
+    // list gives. No frame is sent after a failed stage-A byte, and no stage is retried on its own.
+    //
+    // Cost: 3.2 s in pdphyListen(), then up to three 500 ms attempts, then the 10 s tail - all on the
+    // caller's thread before this service arms its timers, so a boot with dby-pd=1 publishes its first
+    // sample about 15 s later than one without. That is the price of the evidence, paid once.
+    void pdphyGetSourceCap(Sample &s) {
+        if (pdTxRan) return;
+        pdTxRan = true;
+        // 0xff is "this row never got that byte", which is not a register value. resid is how many
+        // stale FIFO bytes stage A took, sent is 1 when stage B's poll saw a latched frame.
+        unsigned cfg = 0xffu, en = 0xffu, filter = 0xffu;
+        int resid = 0, sent = 0, rxSize = -1;
+        unsigned rxStatus = 0xffu;
+        int stage = 1, rc = 0;
+        char residHex[64] = "--", hex[64] = "--", lateHex[64] = "--";
+        int lateSize = -1;
+        unsigned lateStatus = 0xffu;
+
+        // ---- stage A: the four bytes that have to agree before a frame may be sent -----------------
+        rc = pdShape(kAdPdMsgConfig, 0x0fu, kPdMsgConfigSinkValue, &cfg, s);
+        if (rc == 0) {
+            stage = 2;
+            rc = pdShape(kAdPdEnControl, static_cast<uint8_t>(1u << kPdEnControlEnableBit),
+                         static_cast<uint8_t>(1u << kPdEnControlEnableBit), &en, s);
+        }
+        if (rc == 0) {
+            stage = 3;
+            rc = pdShape(kAdPdFrameFilter, 0xffu, kPdFrameFilterSinkValue, &filter, s);
+        }
+        bool opened = rc == 0;
+        if (opened) {
+            stage = 4;
+            uint8_t ack = 0;
+            const Why aw = readByte(kPpidPdphy, kAdPdRxAcknowledge, &ack, s);
+            if (aw != kWhyOk) {
+                rc = 10 + static_cast<int>(aw);
+                opened = false;
+            } else if ((ack & (1u << kPdRxBufferTokenBit)) != 0) {
+                int staleSize = -1;
+                unsigned staleStatus = 0xffu, taken = 0;
+                rc = pdTakeFrame(&staleSize, &staleStatus, &taken, residHex, s);
+                resid = static_cast<int>(taken);
+                if (staleSize >= 0)
+                    kprintf("DbyBattery: pdphy rx-resid size=%d status=0x%02x taken=%u data=%s\n",
+                          staleSize, staleStatus, taken, residHex);
+                opened = rc == 0;
+            }
+        }
+        if (!opened) {
+            kprintf("DbyBattery: pdphy tx src-cap cfg=0x%02x en=0x%02x filter=0x%02x resid=%d sent=0\n",
+                  cfg, en, filter, resid);
+            kprintf("DbyBattery: pdphy tx abort stage=%d rc=%d\n", stage, rc);
+            return;
+        }
+
+        // ---- stage B: the frame, at most kPdTxAttempts times ---------------------------------------
+        int why = 0;
+        for (unsigned attempt = 0; attempt < kPdTxAttempts && !sent; ++attempt) {
+            rc = pdSendFrame(attempt, &stage, s);
+            if (rc != 0) break;
+            stage = 8;
+            const int token = pdWaitToken(kPdTxPolls, kPdTxPollMs, &why, s);
+            if (token < 0) { rc = 10 + why; break; }
+            if (token == 0) {
+                if (attempt + 1u < kPdTxAttempts) IOSleep(kPdTxGapMs);
+                continue;
+            }
+            sent = 1;                    // a frame was latched: that is the answer, taken or not
+            stage = 9;
+            unsigned taken = 0;
+            rc = pdTakeFrame(&rxSize, &rxStatus, &taken, hex, s);
+            break;
+        }
+
+        // ---- stage C: ten seconds of listening, whether or not stage B got an answer -----------------
+        const int late = pdWaitToken(kPdLatePolls, kPdLateMs, &why, s);
+        if (late < 0) {
+            kprintf("DbyBattery: pdphy rx-late stopped: read 0x4b why=%d\n", why);
+        } else if (late == 1) {
+            unsigned taken = 0;
+            const int lrc = pdTakeFrame(&lateSize, &lateStatus, &taken, lateHex, s);
+            if (lrc != 0) kprintf("DbyBattery: pdphy rx-late failed rc=%d\n", lrc);
+        }
+
+        kprintf("DbyBattery: pdphy tx src-cap cfg=0x%02x en=0x%02x filter=0x%02x resid=%d sent=%d\n",
+              cfg, en, filter, resid, sent);
+        kprintf("DbyBattery: pdphy rx size=%d status=0x%02x data=%s\n", rxSize, rxStatus, hex);
+        if (lateSize >= 0)
+            kprintf("DbyBattery: pdphy rx-late size=%d status=0x%02x data=%s\n", lateSize,
+                  lateStatus, lateHex);
+        if (rc != 0) kprintf("DbyBattery: pdphy tx abort stage=%d rc=%d\n", stage, rc);
+    }
+
+    // One byte of the PD PHY's preconditions: read it, and when the masked bits are not already the
+    // wanted ones, store the whole byte (the bits outside `mask` stay as the block left them) and read
+    // it back. 0 = the byte agrees, 10+Why = a read did not answer, 20+writeByte()'s rc = the store did
+    // not land, 30 = the read-back disagreed with what was just written.
+    int pdShape(uint8_t address, uint8_t mask, uint8_t value, uint8_t *seen, Sample &s) {
+        uint8_t cur = 0;
+        Why w = readByte(kPpidPdphy, address, &cur, s);
+        if (w != kWhyOk) return 10 + static_cast<int>(w);
+        *seen = cur;
+        const uint8_t want =
+            static_cast<uint8_t>((cur & static_cast<uint8_t>(~mask)) | (value & mask));
+        if (want == cur) return 0;
+        const int rc = writeByte(kPpidPdphy, address, want, s);
+        if (rc != 0) return 20 + rc;
+        uint8_t back = 0;
+        w = readByte(kPpidPdphy, address, &back, s);
+        if (w != kWhyOk) return 10 + static_cast<int>(w);
+        *seen = back;
+        return back == want ? 0 : 30;
+    }
+
+    // `count` bytes of the RX FIFO at 0x80 as lowercase hex. `hex` is 64 bytes because the bound is
+    // kPdMaxRxBytes = 30, i.e. 60 characters plus a terminator; a byte that does not answer ends the
+    // string where it stopped, and no byte at all is printed as "--" rather than as a zero.
+    unsigned pdHex(unsigned count, char *hex, Sample &s) {
+        static const char kDigits[] = "0123456789abcdef";
+        unsigned at = 0, got = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            uint8_t v = 0;
+            if (readByte(kPpidPdphy, static_cast<uint8_t>(kAdPdRxBuffer + i), &v, s) != kWhyOk) break;
+            hex[at++] = kDigits[v >> 4];
+            hex[at++] = kDigits[v & 0x0fu];
+            ++got;
+        }
+        if (got == 0) { hex[0] = '-'; hex[1] = '-'; at = 2; }
+        hex[at] = 0;
+        return got;
+    }
+
+    // Takes the frame the token belongs to: RX_SIZE 0x48, RX_STATUS 0x4A, at most kPdMaxRxBytes bytes
+    // of RX_BUFFER 0x80, then the token released with 0x4B = 0, the only value this file ever writes
+    // there and the vendor driver's own consume. `size` keeps -1 when RX_SIZE did not answer, `hex` is
+    // always NUL-terminated, and the answer is 0, 10+Why or 20+writeByte()'s rc.
+    int pdTakeFrame(int *size, unsigned *status, unsigned *taken, char *hex, Sample &s) {
+        uint8_t sz = 0, st = 0;
+        Why w = readByte(kPpidPdphy, kAdPdRxSize, &sz, s);
+        if (w != kWhyOk) return 10 + static_cast<int>(w);
+        w = readByte(kPpidPdphy, kAdPdRxStatus, &st, s);
+        if (w != kWhyOk) return 10 + static_cast<int>(w);
+        *size = static_cast<int>(sz);
+        *status = static_cast<unsigned>(st);
+        unsigned n = static_cast<unsigned>(sz) + 1u;
+        if (n > kPdMaxRxBytes) n = kPdMaxRxBytes;
+        *taken = pdHex(n, hex, s);
+        const int rc = writeByte(kPpidPdphy, kAdPdRxAcknowledge, 0x00u, s);
+        return rc == 0 ? 0 : 20 + rc;
+    }
+
+    // The three stores and the two-delay shape that put one Get_Source_Cap on the wire. `stage` is
+    // advanced to the caller's numbering of the store being attempted (5 header, 6 size, 7 control), so
+    // an abort names the register rather than the function. Answers 0 or 20+writeByte()'s rc.
+    int pdSendFrame(unsigned msgid, int *stage, Sample &s) {
+        const uint8_t hdrLo = static_cast<uint8_t>(kPdMsgTypeGetSourceCap | (kPdSpecRev2 << 6));
+        const uint8_t hdrHi = static_cast<uint8_t>((msgid << 1) & 0x0eu);
+        *stage = 5;
+        int rc = writeByte(kPpidPdphy, kAdPdTxBufferHdr, hdrLo, s);
+        if (rc != 0) return 20 + rc;
+        rc = writeByte(kPpidPdphy, kAdPdTxBufferHdrHi, hdrHi, s);
+        if (rc != 0) return 20 + rc;
+        *stage = 6;
+        rc = writeByte(kPpidPdphy, kAdPdTxSize, kPdTxSizeHeaderOnly, s);
+        if (rc != 0) return 20 + rc;
+        *stage = 7;
+        rc = writeByte(kPpidPdphy, kAdPdTxControl, 0x00u, s);
+        if (rc != 0) return 20 + rc;
+        IOSleep(kPdTxSettleMs);
+        rc = writeByte(kPpidPdphy, kAdPdTxControl, kPdTxControlSend, s);
+        return rc != 0 ? 20 + rc : 0;
+    }
+
+    // 1 = a frame is latched, 0 = the window closed with no frame, -1 = the token byte stopped
+    // answering (its Why lands in *why, so the row says a read failed instead of guessing "nothing").
+    int pdWaitToken(unsigned polls, unsigned ms, int *why, Sample &s) {
+        for (unsigned poll = 0; poll < polls; ++poll) {
+            uint8_t ack = 0;
+            const Why w = readByte(kPpidPdphy, kAdPdRxAcknowledge, &ack, s);
+            if (w != kWhyOk) { *why = static_cast<int>(w); return -1; }
+            if ((ack & (1u << kPdRxBufferTokenBit)) != 0) return 1;
+            if (poll + 1u < polls) IOSleep(ms);
+        }
+        return 0;
     }
 
     // One byte of one USID-2 peripheral, and the reason it did not come back.
@@ -1986,30 +2270,34 @@ public:
         // state above is quoted from this tablet's own kernel tree, and =1 still means this tier writes
         // nothing and maps no request channel. The one separate exception is the PD PHY gate below
         // (dby-pd, owner authorisation of 2026-11-30), which is not part of that tier and does not widen
-        // it: two stores to one register, one poll, and no PD message.
+        // it: the vendor's open sequence, one Get_Source_Cap, and the receiver's answer.
         unsigned tier = 0;
         PE_parse_boot_argn("dby-battery", &tier, sizeof tier);
         iclWrite = tier >= 2;
         kprintf("DbyBattery: tier=%u writes=%d\n", tier, iclWrite ? 1 : 0);
         // dby-pd is a second gate rather than a tier, and the difference is deliberate: it is not a
-        // wider licence to write this PMIC, it is the one owner-authorised exception to the read-only
-        // rule for the PD PHY (2026-11-30), and it buys two stores to EN_CONTROL 0x46 and one poll of
-        // the RX token. It is parsed here, beside the argument it extends, so a reader sees both
+        // wider licence to write this PMIC, it is the owner-authorised exception for the PD PHY
+        // (2026-11-30), and it buys the block's open sequence, one Get_Source_Cap and whatever the
+        // source answers. It is parsed here, beside the argument it extends, so a reader sees both
         // decisions on one screen; absent or 0 leaves the 0x1700 window exactly as the probe found it,
-        // which is what every boot before this round was.
+        // which is what every boot before that round was.
         unsigned pd = 0;
         PE_parse_boot_argn("dby-pd", &pd, sizeof pd);
         pdListen = pd >= 1;
         kprintf("DbyBattery: pd=%u pdphy_watch=%d\n", pd, pdListen ? 1 : 0);
-        // The one-shot runs on THIS thread, before the timers are armed, and both halves of that are
-        // on purpose. It can sleep up to kPdWatchPolls * kPdWatchMs = 3.2 s, and the two timers run on
-        // the default IOKit work loop, which every other driver shares - the same loop this file was
-        // already fixed once for holding (see kPolls). The caller here is the boot path that called
-        // census(), so the cost is paid once, before the first sample, and only on a boot whose owner
-        // asked for the watch. The tallies of this probe land in `watch`, never in a published sample.
+        // The one-shots run on THIS thread, before the timers are armed, and both halves of that are on
+        // purpose. pdphyListen() can sleep up to kPdWatchPolls * kPdWatchMs = 3.2 s,
+        // pdphyGetSourceCap() adds up to three 500 ms attempts and the ten-second tail, and the two
+        // timers run on the default IOKit work loop, which every other driver shares - the same loop
+        // this file was already fixed once for holding (see kPolls). The caller here is the boot path
+        // that called census(), so the cost is paid once, before the first sample, and only on a boot
+        // whose owner asked for the gate; on such a boot the first publish is therefore about 15 s
+        // later than on one without it. The tallies of this probe land in `watch`, never in a published
+        // sample.
         if (pdListen) {
             Sample watch = {};
             pdphyListen(watch);
+            pdphyGetSourceCap(watch);
         }
         timer->setTimeoutMS(kFirstMs);
         // After the first full cycle, so the first publish is still the one that carries the gauge.
