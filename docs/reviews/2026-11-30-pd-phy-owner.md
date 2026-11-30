@@ -642,3 +642,77 @@ still running and the log file stays at 0 bytes. That is the shape of the three 
 4. One attempt per boot. A failed capture is retried by restarting the device, never inside the same boot.
 5. A failed capture damages nothing: after every one of these attempts the device still booted normally, and
    `fastboot` and the images were unaffected.
+
+## The enable-and-watch result: the block works, nothing is being said to it
+
+The sections above stop at a read and at a plan for one write. That write has now been made on the
+tablet and the receiver was watched afterwards, so what this section answers is not "is the block there"
+and not "may this EE touch it" but "does enabling it produce a message". In this boot it does not, and
+the two halves are kept apart here exactly as the measurement and the declaration are kept apart above.
+
+### E1. The log, and why it could be read
+
+- File: `C:\Users\BangBang\Desktop\dby-w09-tools\pdenable-145712.log`, **20,065 bytes**, read to its end.
+- The same path had answered **0 bytes** while the listening process still held it. Once that process
+  ended the file was readable at its full length: the capture was there and the handle was still open.
+  That 0-byte reading is the empty capture C1 lists; it was not an empty boot.
+- It belongs to the boot that followed flashing payload
+  `870f1937071dabdf94fbd00786a136aea1ad2d515aba2077e96f13bc2421cb52` and issuing `fastboot reboot`:
+  reboot at 14:57:28, log mtime 14:57:47.
+
+### E2. The rows, verbatim
+
+In time order and unedited. The first row runs into the second because the CDC stream merged them; that
+is how the capture reads and it is not repaired here.
+
+```
+DbyBattery: pdphy apid=37DbyBattery: read opcode=1 sid=0 answered ppid=0x217 addr=0x40
+ msgcfg=0x01 txctl=0x00 enctl=0x00
+DbyBattery: tier=2 writes=1
+DbyBattery: pd=1 pdphy_watch=1
+DbyBattery: rw channel ppid=0x213 apid=33 at 0xc810000 mapped
+DbyBattery: rw channel ppid=0x216 apid=36 at 0xc840000 mapped
+DbyBattery: rw channel ppid=0x217 apid=37 at 0xc850000 mapped
+DbyBattery: write opcode=0 sid=0 answered addr=0x46
+DbyBattery: pdphy enable cur=0x00 now=0x01 token=0 polls=32
+```
+
+### E3. What each row says, and no more
+
+- `rw channel ppid=0x217 apid=37 at 0xc850000 mapped` - the PD PHY's request channel is mapped under
+  this EE, which is the direct result of `openWriteChannels()`'s third pass. A write needs that mapping,
+  and the mapping exists.
+- `write opcode=0 sid=0 answered addr=0x46` - the SPMI write to `EN_CONTROL 0x46` was accepted by the
+  hardware. It neither timed out nor was refused on ownership.
+- `cur=0x00 now=0x01` - `0x00` read before the sequence, `0x00` stored with the bit cleared, `0x01`
+  stored with the bit set, `0x01` read back afterwards. `now` is the value the block returned rather than
+  the constant that was written, so the enable bit landing on the block is confirmed at the hardware
+  level.
+- `token=0 polls=32` - over 32 rounds of 100 ms (3.2 s) `RX_BUFFER_TOKEN` in `RX_ACKNOWLEDGE 0x4B` was
+  zero. `token` is `0` and not `-1`, so every one of those rounds read successfully and the value really
+  was zero; a failed read would have been recorded as a failure and not as an absent message.
+- Together: the block exists, is readable, is writable, accepts being enabled and the listen path works
+  - and in this boot the charger delivered no PD message at all.
+
+### E4. Three readings of `token=0`, none of them eliminated
+
+In the order of the evidence behind them. **Which of the three holds is not decided by this capture.**
+
+1. **The port never established PD communication.** This unit's DTBO turns the PMIC's BC1.2/APSD
+   classification off through `usb-thd-bc-12` and leaves the port decision to an FSA9685 that nothing in
+   this image drives. If `Rd` is not presented on CC as a source expects, the source has no reason to
+   enter negotiation and no `Source_Capabilities` is sent.
+2. **The attached supply is not a PD source.** A Huawei 40 W adapter is USB-A with SCP/FCP and does not
+   speak USB-PD, which would make `token=0` the only possible outcome. Which charger was connected is not
+   something this capture establishes.
+3. **The enable sequence is incomplete.** The vendor `pd_phy_open` writes more than `0x46`: it also
+   writes the `0x4C` frame filter and a `0x4B` acknowledge. Both were skipped here on purpose, because
+   `0x4C` is TCPM's receive policy and writing `0x4B = 0` would discard a message the poll has not taken.
+   By that reasoning the omission can only affect whether a received message is taken correctly and not
+   whether one arrives - which is why this reading is listed third and not why it is excluded.
+
+### E5. What is still missing
+
+- No `Source_Capabilities`, no `RDO`, no `Accept` and no `PS_RDY` has been observed, here or in any
+  earlier capture, so the runtime sink PDO table still has no evidence behind it.
+- The device tree's 5 V / 2 A and 9 V / 1.5 A remain a declaration.
