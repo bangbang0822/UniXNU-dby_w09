@@ -27,9 +27,9 @@ on:
         type: boolean
         default: false
       runner:
-        description: "Runner image. macos-26 is what this board is qualified on; the older images are the fallback when GitHub has no capacity for it (the 2026-11-16 runs were cancelled with 'not acquired by Runner of type hosted even after multiple attempts')"
+        description: "Runner image. macos-26 is what this board is qualified on; the older images are the fallback when GitHub has no capacity for it (the 2026-11-16 runs were cancelled with 'not acquired by Runner of type hosted even after multiple attempts'). macos-26, macos-15 and macos-latest are all arm64, and GitHub's own notice for those cancellations says only that jobs 'targeting macOS arm64 runners may experience longer queue times', so the two Intel labels are the x86_64 escape route: macos-15-intel and macos-26-intel are standard images (4 vCPU, 14 GB, free on public repositories), not larger runners."
         type: choice
-        options: ["macos-26", "macos-15", "macos-14"]
+        options: ["macos-26", "macos-15", "macos-14", "macos-15-intel", "macos-26-intel"]
         default: "macos-26"
 
 permissions:
