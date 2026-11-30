@@ -152,7 +152,13 @@ jobs:
           defconfig=$(shasum -a 256 ../device/configs/dby_w09_bootstrap_defconfig | cut -d' ' -f1)
           helper=$(shasum -a 256 scripts/build-owner-systemos-policy.py | cut -d' ' -f1)
           seed_inputs=$(cat "$seed" "$inputs" | shasum -a 256 | cut -d' ' -f1)
-          key="bootstrap-v3-${OS_PROFILE}-${board_bootstrap:0:16}-${core:0:16}-${uefi:0:16}-${defconfig:0:16}-${helper:0:16}-${seed_inputs:0:16}"
+          # The cache holds host tools built by this runner, so the key has to say which machine
+          # built them: the runner input spans both architectures (macos-26, macos-15 and macos-14
+          # are arm64; macos-15-intel and macos-26-intel are x86_64), and an Intel host that
+          # restored an arm64 cache would stop later with "Bad CPU type in executable". The
+          # device/core/UEFI hashes above are identical on both, so uname -m is the missing part.
+          arch=$(uname -m)
+          key="bootstrap-v3-${OS_PROFILE}-${arch}-${board_bootstrap:0:16}-${core:0:16}-${uefi:0:16}-${defconfig:0:16}-${helper:0:16}-${seed_inputs:0:16}"
           printf 'seed-ready=true\nkey=%s\n' "$key" >> "$GITHUB_OUTPUT"
           echo "bootstrap cache key: $key"
       - uses: actions/cache/restore@v4
@@ -166,8 +172,15 @@ jobs:
           # by the Vulkan runtime build") before it configures Mesa's Vulkan runtime; bison and flex
           # generate src/freedreno/ir3/ir3_parser.c, and macOS ships bison 2.3, which cannot; shaderc
           # and spirv-tools are what gen-turnip-smoke-shaders.py runs (`glslc` then `spirv-val`).
-          brew install dtc llvm lld cmake mtools ninja glslang bison flex shaderc spirv-tools openssl@3 \
-                       blacktop/tap/ipsw
+          #
+          # blacktop/tap/ipsw is deliberately not installed. The core's only caller is its AEA
+          # decryption (scripts/unixnu/ipsw.py, decrypt_aea), and this workflow never decrypts an
+          # AEA member: the restore image is downloaded whole and its two disk images are unzipped
+          # and mounted with hdiutil in "verified root inputs". Homebrew's tap trust is what failed
+          # the step on the Intel image ("Refusing to load formula blacktop/tap/ipsw-frida from
+          # untrusted tap blacktop/tap") after the tap's cask failed to load with "invalid 'zap'
+          # stanza"; the arm64 image installed the tool and no step ran it either.
+          brew install dtc llvm lld cmake mtools ninja glslang bison flex shaderc spirv-tools openssl@3
           # The Metal bridge is a Rust static library and build-adreno-metal-bridge.py asks for the
           # pinned toolchain by name (`cargo +1.98.0`), which the image's default Rust does not have.
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
@@ -187,7 +200,7 @@ jobs:
           # Fail fast, naming the tool, before forty minutes of build.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool openssl \
-                   mformat mcopy ipsw; do
+                   mformat mcopy; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in llvm-nm llvm-objcopy llvm-ar; do
