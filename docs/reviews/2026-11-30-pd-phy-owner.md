@@ -24,8 +24,10 @@ regression baseline no longer describes the tree. It changes no code, no baselin
   and which driver engine owns it, not the register window.
 - The vendor node also carries the tablet's default sink capability table,
   `qcom,default-sink-caps = <0x1388 0x7d0 0x2328 0x5dc>`: 5000 mV / 2000 mA and 9000 mV / 1500 mA. That
-  is a declaration, not a runtime contract — no Source_Capabilities, RDO, Accept or PS_RDY has been
-  observed on this device.
+  is a declaration, not a runtime contract. **Superseded in part**: one `Source_Capabilities` has since
+  been received on this device and decoded (section K, 2026-12-01) — a two-object table, 5 V / 3.0 A and
+  9 V / 2.22 A from an Apple 20 W adapter — while no `RDO`, `Accept` or `PS_RDY` has been observed,
+  because the read-only image that received it sends no `Request`.
 - What is measured on the device is the block's *existence, this EE's write permission and three of its
   bytes*: `msgcfg`, `txctl` and `enctl` were read on 2026-11-30 and answered `0x01`, `0x00` and `0x00`
   (see the last section), so the block is a configured PD 2.0 sink that was never enabled. No PD policy
@@ -1597,3 +1599,244 @@ that follows is *not* rejected - which is the single sentence J1 exists to make 
 frames arrive within one poll of a `rel=0` take failure (J2); and whether the exchange ends in
 `pd ps-rdy ... contract=9000mV/1500mA`. Nothing in this section authorises a flash; J6 does, and it says
 not yet.
+
+## K. The read-only boot: the first PD frame this port received, and a latch that read zero
+
+`payload-latch.img` is the first image in this port's history that has carried a PD frame in either
+direction, and it is the **read-only** variant: it decodes and logs whatever arrives, and it sends no data
+object at all, so `0x62..0x65` are not written by this build. This section records the boot, the frame,
+what that frame proves and what it does not. It is written after the fact — the commit that carries this
+section builds nothing, flashes nothing and changes no code.
+
+### K1. The image, the conditions, and the one provenance fact that must not be blurred
+
+- Image: `payload-latch.img`. `payload.img` sha256
+  `26781d7006a47d36410d76043a4a288b86e4d9331218928e45604950f986e55f`, **218,103,808 B**, and
+  `kernel_sha256` `276225390474bebc14b45b90631b8f8b0735f287e00f2cb974f02b56eab9acc2`.
+- It was built from the **uncommitted** working-tree `package/DbyBattery.cpp` of the checkout that flashed
+  it — the read-only variant. The build says so itself, in its own closing row: `pd readonly build: no
+  request sent caps=1`. So this boot is evidence about a source file that exists in no commit, which is
+  why this section cites rows and an image hash rather than a revision, and why the code change behind the
+  variant is owed its own commit.
+- Attached supply: an **Apple 20 W USB-C power adapter**, C-to-C — a standard fixed-PDO PD source, not the
+  Huawei SCP/FCP head the earlier rounds were attached to. The tablet was cold started.
+- The panel row's `time=` was frozen at **78 s**. That is the boot page's own render counter and not XNU
+  uptime (see the section on `time=4s`), so it says the render round stopped while the kernel kept going:
+  the SHLOG message window kept writing, and that window is where every row below was read from.
+
+### K2. The rows, verbatim
+
+In the order the window offered them, unedited. The stamps are not monotonic — `91.429557` follows
+`91.429834` — and they are reproduced exactly as printed.
+
+```
+[   91.429744]: DbyBattery: pdphy tx src-cap cfg=0x01 en=0x01 filter=0x21 resid=0 sent=1
+[   91.429834]: DbyBattery: pdphy rx size=9 status=0x00 bytes=10 data=61252c910108ded00200
+[   91.429557]: DbyBattery: pdphyrq at=post rt=0x00 lat=0x00
+[   91.429656]: DbyBattery: pd tail done frames=0 polls=6350 late-ack=0x00
+[   91.429902]: DbyBattery: pd readonly build: no request sent caps=1
+[   91.430062]: DbyBattery: pd typec vbus=1 cc=1 att=1 rp=3a ori=1 dfp=0 legacy=0 type=ocp
+[   91.430095]: DbyBattery: pd typec raw rt=0x10 snk=0x02 sm=0x23 misc=0x39 leg=0x04 apsd=0x01 res=0x02 reads=7
+```
+
+The tail's seven pokes follow, and none of them was answered. Every one takes the un-suffixed spelling
+(`at=%us`), which is the row the send path prints when it succeeded — the failure spelling carries `rc=`
+and `stage=`, and none of these rows carries either — so each poke was stored and left the port.
+
+```
+[   30.341633]: DbyBattery: pd tail poke#0 at=8s
+[   39.675770]: DbyBattery: pd tail poke#1 at=16s
+[   49.025114]: DbyBattery: pd tail poke#2 at=24s
+[   58.392082]: DbyBattery: pd tail poke#3 at=32s
+[   67.764829]: DbyBattery: pd tail poke#4 at=40s
+[   77.124141]: DbyBattery: pd tail poke#5 at=48s
+[   86.487004]: DbyBattery: pd tail poke#6 at=56s
+```
+
+Immediately after each of the seven, the transmit path reads the interrupt pair, and all seven read the
+same two zeroes: `DbyBattery: pd tx-latch at=after-poke rt=0x00 lat=0x00`.
+
+### K3. What the frame is: one header, two objects, and arithmetic that leaves nothing to taste
+
+`data=61252c910108ded00200` is ten bytes, which fits exactly: a two-byte header and two eight-byte data
+objects. Header `0x2561`, little endian `61 25`:
+
+| field | expression | value | reading |
+| --- | --- | --- | --- |
+| object count | `(0x2561 >> 12) & 7` | `2` | two data objects, 2 + 8 = 10 bytes |
+| MessageID | `(0x2561 >> 9) & 7` | `2` | the *source's* own counter, not an echo of ours |
+| power role | `(0x2561 >> 8) & 1` | `0` | the peer is the **Source** |
+| specification revision | `(0x2561 >> 6) & 3` | `1` | PD 2.0 |
+| message type | `0x2561 & 0x1f` | `1` | **`Source_Capabilities`** |
+
+The MessageID is worth its own sentence because it is the mistake J1 removed: `2` is the source's next
+transmission number, and a sink that matched it against the id of its own `Get_Source_Cap` would have read
+a legal frame as stale. Nothing here counts as a duplicate match.
+
+Object #1, `2c 91 01 08` = `0x0801912C`:
+
+| field | expression | value |
+| --- | --- | --- |
+| supply type | `(>>30) & 3` | `0` Fixed Supply |
+| unconstrained power | bit 27 | set — an external supply, not a battery |
+| voltage | `((>>10) & 0x3ff) * 50 mV` | `100 * 50` = **5000 mV** |
+| maximum current | `(& 0x3ff) * 10 mA` | `300 * 10` = **3000 mA** |
+
+⇒ **5 V / 3.0 A**.
+
+Object #2, `de d0 02 00` = `0x0002D0DE`:
+
+| field | expression | value |
+| --- | --- | --- |
+| voltage | `((>>10) & 0x3ff) * 50 mV` | `180 * 50` = **9000 mV** |
+| maximum current | `(& 0x3ff) * 10 mA` | `222 * 10` = **2220 mA** |
+
+⇒ **9 V / 2.22 A**.
+
+Those two pairs are the Apple 20 W USB-C power adapter's published output — 5 V 3 A and 9 V 2.22 A — so
+the far end is identified as a standard fixed-PDO PD source and not a private-protocol head. The
+arithmetic above is done by hand from the ten `data=` bytes, so it is repeatable from the row without
+trusting a decoder; the read-only variant computes and prints the RDO a `Request` would have carried, and
+that row is not part of this argument because the RDO in K8 is also computed by hand.
+
+### K4. What the rows establish, and where the boundary is
+
+Established, each with the row that carries it:
+
+1. **The transmit path works.** The source answered *this* file's `Get_Source_Cap`. A PD source sends
+   `Source_Capabilities` on attach, after a reset, or in answer to a `Get_Source_Cap` and never on a timer
+   (section F3). The boot-time attach was long gone: the PHY is not enabled until roughly uptime 22 s
+   (`pd tail poke#0 at=8s` prints at 30.3 s, so the tail opened near 22 s), while the source's own
+   post-attach send budget is about five seconds (`PD_T_NO_RESPONSE` 5000 ms over `PD_T_SEND_SOURCE_CAP`,
+   about 33 attempts). A caps table at 91 s can only exist because our control frame was received.
+2. **The receive path works.** Ten bytes came back complete: `bytes=10` is what the take read, `size=9` is
+   the size byte's count-minus-one, and `status=0x00` with `reads=7` says the framing was clean. `resid=0`
+   says stage A had found no stale byte in the FIFO, so this frame is the answer to the frame just sent
+   and not a leftover. `sent=1` is stage B's poll seeing a latched frame — the row's own definition.
+3. **The peer is a real PD source**, and the frame is internally complete — two declared objects, two
+   decoded, ten bytes accounted for (K3).
+4. **GoodCRC is produced by the PHY in hardware.** This is the assumption this document carried as its
+   head risk — I7(i) listed it first because, if it were false, every compliant source would retransmit
+   and finally reset, and this file would have to build the control frame itself. It is now measured, and
+   one frame proves it: the source treated the `Get_Source_Cap` as *validly received* and replied to it. A
+   source discards a frame whose `GoodCRC` it never saw, so the reply is evidence that the ack went out;
+   our file builds no `GoodCRC` and has no register that could have sent one, so the ack came from the
+   block. `0x62..0x65` are not written by this build, so nothing about a data object rides on this.
+5. **`FRAME_FILTER = 0x21` means "set bit receives", as F recorded.** If a clear bit had been the enabling
+   value, this frame could not have entered the receiver; `filter=0x21` is a read-back and the frame
+   arrived with it in place.
+6. **The earlier `sent=0` rows were a property of that boot's peer, not of this port.** The explanation (b)
+   of that earlier entry — the BMC transceiver unpowered, because this file never touches `vdd-pdphy` — is
+   excluded for this image: a block that received a frame and had it accepted with a `GoodCRC` that the
+   source honoured has a working front end. Explanation (a) is not generalised: nothing here says the
+   Huawei head speaks PD, and the earlier entry was right to refuse that conclusion. What is settled is
+   narrower and is exactly what that entry would not claim then — the empty result belonged to the far end.
+
+Not established, and not to be written as established:
+
+1. **`Request` → `Accept` → `PS_RDY` has never run.** This variant sends no data object by design. No part
+   of a contract has been requested, granted or observed, and no charging current is attributable to PD in
+   this boot.
+2. **The interrupt-latch criterion is unavailable** (K6, and it is a limit in the record because a real
+   event left the registers at zero).
+3. **Whether a hard reset returns this link to a negotiable state** is not decided by these rows (K7).
+4. **The closing port rows are not decoded bit by bit.** `type=ocp` and `misc=0x39` are traces of the
+   reset/power cycle this round went through, recorded raw (K7).
+5. **The bit order of `0x18` against the DT interrupt order** is still unobserved, and this boot weakens
+   rather than strengthens it.
+
+### K5. Why this frame is the `GoodCRC` proof, and what it is not
+
+The chain is short and each link is either measured or documented. Our file stores one control frame into
+the transmit FIFO (`0x60`, `0x61` header, `0x42` size, `0x44` send) and never touches the receive ack. The
+source received it — no other reading produces a caps table at 91 s (K4.1). For a source to act on a
+received frame it must first have transmitted `GoodCRC`, because the sender-side rule is that a frame the
+receiver does not acknowledge is discarded and the message is retransmitted; a source that never saw the
+ack would have gone on retransmitting an unanswered `Get_Source_Cap` rather than answering it. So the
+`GoodCRC` exists, this file did not build it, and `sent=1` is the block's own report that a frame was
+latched. The one thing this does **not** say is which interrupt bit reports it: the latch pair read `0x00`
+through the whole boot, which is the next subsection and not a footnote.
+
+### K6. The latch read `0x00` in a boot where events are known to have happened
+
+`0x10` `INT_RT_STS` is what is pending now and `0x18` `INT_LATCHED_STS` is what the block remembers (I3).
+In this boot, at the same instant, one control frame was stored and sent and one ten-byte frame was
+received and acked. The pair read:
+
+- `pdphyrq at=post rt=0x00 lat=0x00` — the row that closes the sixty-second window;
+- `pd tx-latch at=after-poke rt=0x00 lat=0x00`, seven times, after seven frames that each left the port.
+
+Both registers read zero every time they were read. Two mutually exclusive explanations survive and no row
+in this window separates them:
+
+- **(a)** `0x18` is not this peripheral's latched-status register — the offset, or the page of the window it
+  lands in, is wrong.
+- **(b)** the offset is right, and the block records nothing there until the interrupt is enabled, i.e.
+  `INT_EN_SET 0x15` must be written first.
+
+What follows from the observation is a rule, and it is the reason this document now treats the latch as a
+limit rather than as an instrument: **a zero from this pair must be read as "the criterion did not fire",
+never as "nothing happened".** The one-way inference the pair was installed for — a set bit would prove the
+front end was powered and listening without depending on the boot's timing — has still never produced a
+bit, and this boot shows the converse is unavailable too. Resolving (b) means writing `0x15`, which is a
+new write address and outside this file's set; resolving (a) means re-deriving the offset from the vendor
+driver's table and matching it against this window, which is a read and a review. Neither is done here, and
+the bit names stay exactly what they were: the DT node's eight interrupt names in order, inferred and not
+measured.
+
+### K7. The tail: sixty seconds, seven pokes, and a reset that decides nothing by itself
+
+The source answered the caps frame and then, per the protocol, waited `tSenderResponse` (24-30 ms) for a
+`Request` that this build never sends and reset the port. What the tail records is
+`pd tail done frames=0 polls=6350 late-ack=0x00`: **no frame at all** in sixty seconds, and seven pokes
+that each left the port (K2) and were each unanswered. Why the frame went unanswered is not recorded
+here; the shape is this: the tail opened at roughly 22 s, so the source's reset — and any re-announcement
+of its capabilities that followed it, six hundred to a thousand milliseconds later — fell between the
+exchange and the tail's first poll, and the window therefore starts after the interesting edge.
+
+That silence is consistent with a sink that never answers a caps frame, which is what this variant is. It
+does not settle the hard reset. Whether the source's re-announcement was simply missed in that gap, or
+whether the recovery did not return the link to a negotiable state, is not separated by any row here, and
+the seven unanswered pokes are the only hint that the port was not talking any more.
+
+Two more observations are recorded rather than interpreted. The closing port rows read `type=ocp` with
+`res=0x02` — the `APSD_RESULT_STATUS` OCP classification (`kOcpResultBit`) — and `misc=0x39`, which carries
+bit 4, the header's `VBUS_ERROR`; both are traces of this round's reset and power cycle on this unit and
+neither has been confirmed bit by bit. And `vbus=1 cc=1 att=1 rp=3a ori=1 dfp=0 legacy=0` says the socket
+was attached as a sink throughout, so the silence is not a detached cable.
+
+Where the boundary sits, in one sentence: **the port can receive, transmit and ack a PD frame; it has not
+been shown to be able to finish a negotiation, and nothing here says it cannot.** No row in this document
+supports reading this boot as "the device does not support PD" — it is the counter-example to that
+sentence, and the earlier entry that refused that conclusion stands.
+
+### K8. The next step: PDO #2 at 1500 mA, and the authorisation it needs
+
+The adapter offers `9 V / 2.22 A` in object #2 and this unit's DT sink table stops at `9 V / 1.5 A`
+(`qcom,default-sink-caps`), so the `Request` should name object position 2 at 1500 mA. With object position
+1-based in bits 31:28, USB Communications Capable in bit 25, No USB Suspend in bit 24, operating current in
+bits 19:10 and maximum in bits 9:0, all in 10 mA units (I1):
+
+```
+RDO = (2 << 28) | (1 << 25) | (1 << 24) | (150 << 10) | 150 = 0x23025896
+```
+
+`0x23025896` is the same value the fifth review round at `9c5596b` computed by hand. The contract it would
+ask for is 9 V × 1.5 A = **13.5 W**, this unit's fixed-PD ceiling and not the adapter's 20 W.
+
+Executing it is a write to `0x62..0x65` — the first four data-object bytes — and that write is **outside
+the owner's authorisation**, which has not been given: the authorisation in hand covers enabling the block
+and its transmit path, not a data object. So the next step is blocked on that line rather than on code, and
+the record must not quietly absorb it. If the authorisation is given, the same round has to decide what it
+does with the answer: `Accept` opens the second 500 ms window, `PS_RDY` makes the contract (`pd ps-rdy ...
+contract=9000mV/1500mA` is the row that would prove it), and `Reject`, `Wait` or `Not_Supported` ends the
+attempt with nothing re-sent.
+
+### K9. What this round did not do
+
+No build and no flash are part of the commit that carries this section: the boot predates it and every
+number above is quoted from an image that already exists. Nothing at `0x62..0x65`, `0x4E`, `0x48`, `0x4A`,
+`0x15`, `0x14` or `0x11` was written by this boot; the only new reads this variant adds are the interrupt
+pair and the port block, and both of those are read-only by construction.
+The latch question is recorded as a limit, not resolved; the hard-reset question is recorded as open; and
+no contract, no charge and no current is claimed.
