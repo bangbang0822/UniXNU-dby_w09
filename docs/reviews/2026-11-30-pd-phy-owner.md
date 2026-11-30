@@ -622,9 +622,12 @@ ends the boot whose rows were being captured, so that boot's kprintf is gone per
 
 ### C3. What the capture misses cannot be replayed
 
-`pdphy enable …` is kprintf: it travels through the `_cnputs` tee into the CDC and is not written to the SHLOG
-window. `sheng-log-replay=1` replays only the window rows SHLOG holds, so a replay cannot reconstruct a kprintf. To
-see that row again the device has to boot again.
+`pdphy enable …` is kprintf, and the sentence that stood here - that such a row is never written to the SHLOG
+window - is wrong; section F corrects it from measurement rather than from argument. `package/BootLog.c:1595`
+`copy_msgbuf()` copies XNU's own message buffer into the window (`:1784`), and the row section F quotes is that
+copy of a kprintf row. What survives a dead console is therefore the window and not the CDC, and
+`sheng-log-replay=1` still replays only what the window holds: a row that no round captured, or that the ring had
+already wrapped past, is gone, and re-reading an old one still means a new boot.
 
 ### C4. A handle opened across the UEFI→XNU re-enumeration reads nothing
 
@@ -694,9 +697,12 @@ DbyBattery: pdphy enable cur=0x00 now=0x01 token=0 polls=32
 - Together: the block exists, is readable, is writable, accepts being enabled and the listen path works
   - and in this boot the charger delivered no PD message at all.
 
-### E4. Three readings of `token=0`, none of them eliminated
+### E4. Three readings of `token=0`, and which of them the later boot closes
 
-In the order of the evidence behind them. **Which of the three holds is not decided by this capture.**
+In the order of the evidence behind them. **Which of the three holds is not decided by this capture**, which is
+why section F reopens it: the boot that followed read `FRAME_FILTER 0x4C` as `0x00` before writing it, so the
+silence read here belongs to a closed receiver. The readings are kept as the reasoning a silent poll can and
+cannot carry, not as the result of this boot.
 
 1. **The port never established PD communication.** This unit's DTBO turns the PMIC's BC1.2/APSD
    classification off through `usb-thd-bc-12` and leaves the port decision to an FSA9685 that nothing in
@@ -711,8 +717,165 @@ In the order of the evidence behind them. **Which of the three holds is not deci
    By that reasoning the omission can only affect whether a received message is taken correctly and not
    whether one arrives - which is why this reading is listed third and not why it is excluded.
 
+**Superseded 2026-11-30 by section F.** The 3.2 s of this capture ran with `FRAME_FILTER 0x4C = 0x00`, i.e.
+with the receiver filtered closed, so none of the three readings above is decidable from it: a receiver that
+was never allowed to latch a frame cannot report on the source, the cable or the port. The next boot completed
+the open sequence - `0x4C = 0x21` read back as `0x21` - and still returned `token=0`, which closes reading 3;
+readings 1 and 2 are not conclusions a silent listen can reach at all (section F3).
+
 ### E5. What is still missing
 
 - No `Source_Capabilities`, no `RDO`, no `Accept` and no `PS_RDY` has been observed, here or in any
   earlier capture, so the runtime sink PDO table still has no evidence behind it.
 - The device tree's 5 V / 2 A and 9 V / 1.5 A remain a declaration.
+
+## The SHLOG boot: the receive filter was closed, and that voids the earlier negatives
+
+Round of 2026-11-30 at HEAD `78e8a3f`, after `1615c9c` added the `0x4C` and `0x4B` writes and `c67f811`
+recorded them. Unlike every capture above, this one did not come from the CDC: the row was read out of the
+SHLOG message window, so a console that never answered cost nothing. What it measures is the first fact in
+this document that separates "the source said nothing" from "the receiver was not listening", and it does so
+against the earlier rounds rather than in their favour.
+
+### F1. The boot, the window and the one row
+
+- Payload `d07e27bf37f172c15a489f320a125fcdbe68d9d68ea9cf71b2ba7075133f5faa` - the first image that carries
+  both the `0x4C` frame-filter write and the `0x4B` acknowledge; kernel `f570beb7…` (truncated in this record,
+  not by the build).
+- SHLOG header of that boot: `boot_id=0x17347517`, `msg_bytes=37852`, `slots_written=97`, `uptime_s=192`,
+  `state=2`. The fields are the writer's own (`package/BootLog.c:245-257`, and the state values at
+  `package/BootLog.c:1738-1808`): 37,852 bytes of message text, 97 slot rounds written, 192 s of uptime at
+  the last header write, state 2 = writing normally.
+- The message ring holds one `pdphy` row, verbatim:
+
+```
+[22.458223]: DbyBattery: pdphy enable cur=0x00 now=0x01 filter=0x00 fset=0x21 token=0 polls=32
+```
+
+- The row is `package/DbyBattery.cpp:1298`, printed once the loop at `:1285-1297` has finished, and every field
+  in it came back from a read: `cur` and `now` from `EN_CONTROL 0x46` (`:1199`, `:1231`), `filter` from
+  `FRAME_FILTER 0x4C` read *before* the write (`:1248`), `fset` from the same byte read back *after*
+  `0x4C = 0x21` (`:1259`), and `token` from `RX_ACKNOWLEDGE 0x4B` polled 32 times (`:1287`). A byte that did
+  not answer would have printed `-1` for the token (`:1290`) or stopped the sequence with a `why=` row, and
+  neither appears.
+- Timing, as arithmetic and not as observation: the loop polls, breaks on a set token, and sleeps 100 ms
+  between polls (`:1296`), so a `polls=32` row carries 31 sleeps - about 3.1 s - and its own timestamp is the
+  end of the window. The window therefore ran from about 19.3 s to 22.46 s after the message buffer opened.
+
+### F2. What the row establishes
+
+1. **`FRAME_FILTER 0x4C` is `0x00` in the cold state, which is a closed receiver.** The byte read before any
+   write on this boot is `0x00`. In this register a set bit *enables* that frame type - bit 0 is `EN_SOP`,
+   bit 5 is `EN_HARD_RESET` (`usbpd.h:52-55`, the same two bits downstream and upstream) - so a clear byte
+   filters every SOP frame out, and every frame a sink is ever sent is an SOP frame. No image before
+   `1615c9c` wrote `0x4C` at all, so every earlier `token=0` experiment, the `870f1937…` boot of section E2
+   included, ran against a filtered receiver and is **void as evidence about the source**: its silence says
+   nothing about the charger, the cable or the port.
+2. **Our writes reach the hardware.** `cur=0x00` before and `now=0x01` after the read-modify-write of
+   `EN_CONTROL` (`:1204-1236`), `filter=0x00` before and `fset=0x21` after the `0x4C` write (`:1253-1269`).
+   Both `now` and `fset` are read-backs of the byte as the block returns it, not the constants that were
+   stored, so the write channel mapped at `0xc850000` and the write transaction itself are sound.
+3. **With the filter open and the block enabled, the 3.2 s window still latched nothing.** `fset=0x21` was
+   read back before the `0x4B = 0` and before the poll began, so the receiver that polled had its SOP filter
+   on and its enable set, and `token=0 polls=32` is that receiver's answer.
+
+### F3. What is inference, and is not recorded as established
+
+4. **USB-PD is event-driven, so a silent window is the expected shape rather than a verdict on the source.**
+   Source_Capabilities is sent on attach, or when the source needs to renegotiate; after a negotiation
+   completes (PS_RDY) the link is quiet. This payload listens about 19-22 s after the kernel's message buffer
+   opens, and if the cable was already attached the source had finished negotiating before the kernel
+   started, which leaves that window with no reason to contain a frame. This is the reading that fits the
+   evidence, and it is inference: the row does not say when the cable was attached, and no attach event is
+   recorded in that boot.
+5. **A silent listen therefore cannot decide whether the source is a PD source.** That question needs an
+   action the port can observe - a sink-side `Get_Source_Cap`, which is a transmit this round did not make, or
+   a cable plug or unplug inside the window. A longer listen is not a stronger experiment, because it does not
+   change what the source has a reason to send.
+
+### F4. What is not established
+
+6. **No PD frame has ever been received.** There is no runtime sink PDO reading on this device, the receive
+   status at `RX_STATUS 0x4A` has never been recorded holding a stale message, and `RX_BUFFER 0x80` has never
+   been read (a read there moves the pointer, which is why the probe leaves it alone).
+7. **Nothing here says whether the laptop's USB-C port or a PD charger negotiated before the kernel started.**
+   That would need the source's own view, an attach event inside a window, or a `Get_Source_Cap` round, and
+   this record holds none of the three.
+
+### F5. What this supersedes, and what it leaves
+
+Section E4 is the one part of this document that a later measurement overturns, and it is corrected beside
+itself rather than rewritten: reading 3 there is what the `0x4C` default explains, and readings 1 and 2 are
+not reachable by a silent listen at all. Section C3's kprintf sentence is corrected in place. Section E5
+stands unchanged - no Source_Capabilities, no RDO, no Accept and no PS_RDY has been observed - and the device
+tree's 5 V/2 A and 9 V/1.5 A stay a declaration.
+
+## The panel's `time=4s` is a stopped render, not a stopped kernel
+
+The boot-diagnostics screen paints `time=%us` at `package/BootProgress.c:279`, and the number is `seconds()`,
+which `package/BootProgress.c:219-221` defines as counter ticks since `boot_progress_epoch`: the screen's own
+age since BootProgress initialised, not XNU's uptime and not a hang account. A value that stops advancing
+therefore says the render round stopped, and only then whether the kernel did.
+
+- The monitor thread calls `boot_progress_poll()` and then `boot_log_tick(now)` on the same `now`
+  (`package/BootProgress.c:1294-1298`), while the poll returns without drawing when
+  `!enabled || state.frozen || !take()` (`package/BootProgress.c:866`). The log tick sits after that return,
+  so a closed render gate freezes the painted number and leaves the window writer running.
+- This boot is that shape, and both halves are in one file: the panel read `time=4s` while the same boot's
+  SHLOG header reads `uptime_s=192` with `slots_written=97` (section F1) - about 2 s per slot round, which is
+  the writer's cadence. The screen stopped at 4 s; the boot was alive at 192 s and wrote 97 rounds.
+- The touch bring-up does not overturn that, and the blocking mechanism a first reading of the panel suggests
+  is not the one the numbers support. `boot_progress_poll()` does enter `dby_touch_probe_entry()` on the
+  caller's thread (`package/BootProgress.c:860`, and the monitor's own call at `:1342`), and that entry maps
+  windows, runs the pin and clock census and starts the stage-2 ladder
+  (`package/DbyTouch/DbyTouch.cpp:5493-5634`, the thread start at `:5616-5627`), whose firmware upload sleeps
+  through `dbyBusDelay()` -> `IOSleep()` (`:1994-1999`, upload at `:3421-3437`). A round held there would
+  have frozen the slot writer as well, and 97 slots say it did not, so on this boot the render stopped for a
+  reason inside the gate at `:866`; which of the gate's three conditions closed is not recorded.
+- `pdphyListen` cannot explain the 4 s on any reading: its window ends at 22.458 s (section F1), after the
+  number the panel froze on.
+
+Where the boot actually stops is userland, and it stops on purpose in this configuration: `launchd` starts
+and Data refuses writes because this SHLOG-only payload carries neither `sheng-data-persist` nor
+`sheng-data-reset`. That is the price of the userdata write boundary and not a regression, and the earlier
+CDC captures show the same stop; nothing in this round's numbers moves it.
+
+## The console and fastboot fail for one reason, and evidence goes through EDL
+
+A round of console captures was lost to a Windows error that reads like a fastboot defect and is not one.
+Because the CDC is the only live channel this board has, that loss decides where evidence is taken from.
+
+### The error, decoded
+
+- `fastboot` prints `Status read failed (Too many links)`. In AOSP's `fastboot/usb_windows.cpp`, `Write()` and
+  `Read()` both do `errno = GetLastError();` and then print through `strerror(errno)`, so a Win32 status is
+  translated by the C runtime's table instead of the system table. `strerror(31)` is "Too many links" - the
+  *CRT's* errno 31 - while the value that was stored is Win32 31, `ERROR_GEN_FAILURE`, whose text is "A device
+  attached to the system is not functioning." The printed sentence and the real condition are two different
+  error spaces.
+- It is **not** `ERROR_TOO_MANY_LINKS`, which is 1142, and **not** `ERROR_CRC`, which is 23. Both numbers sit
+  in the same neighbourhood of Windows literature as that message, and neither is what happened here.
+- The serial port answers in the same words: `SerialPort.Open()` raises "A device attached to the system is
+  not functioning.", which is Win32 31 spelled correctly. The console failure and the fastboot failure are
+  therefore one condition on the device's USB interfaces rather than two independent faults.
+- `fastboot: FAILED (Write to device failed (no link))` is the same path one write later - a bulk-out that
+  failed, with `errno = GetLastError()` and `strerror()` again. The bracketed text is a CRT string too:
+  measured on this host the runtime's table over 1-300 carries "link" in four entries, 18 "Improper link",
+  31 "Too many links", 114 "too many symbolic link levels" and 121 "no link" - so "no link" is errno 121, and
+  Win32 121 is `ERROR_SEM_TIMEOUT`, which is what a bulk-out that timed out would leave behind. That pairing
+  is the inference and not the measurement, because the transcript prints no code; the earlier guess that
+  this wording was a libusb backend string is withdrawn in favour of it.
+
+### What it changes
+
+- kprintf output is not a durable record of a boot, and a dead CDC handle takes the live stream with it.
+  The window survives that, because `package/BootLog.c:1595` `copy_msgbuf()` copies XNU's message buffer into
+  it (`:1784`) - which is how section F1's row was obtained from a boot whose console never answered.
+- Evidence is therefore read in EDL with `fh_loader` against the SHLOG window instead of from a serial
+  handle, and `fastboot oem edl` is the software route into EDL when the normal path is the broken thing.
+- A dead serial interface recovers only by USB re-enumeration - a device restart or a cable replug - and that
+  re-enumeration ends the boot whose output was being captured. Sections C2 and C5 stand unchanged.
+
+Sources: [fastboot/usb_windows.cpp](https://android.googlesource.com/platform/system/core/+/refs/heads/main/fastboot/usb_windows.cpp)
+and the [system error codes 0-499](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
+table that gives `ERROR_GEN_FAILURE` its text.
