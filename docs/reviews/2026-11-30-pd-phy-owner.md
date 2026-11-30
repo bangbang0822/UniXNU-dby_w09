@@ -300,3 +300,47 @@ boot that works — the last one is the 2026-11-29 payload, which is not this co
 state is "gate red for known, dated reasons", not a green gate obtained by moving the reference. Until a
 boot from the current configuration reaches the desktop, every future gate run must be read against the
 table above rather than against its exit code.
+
+Two corrections to that table from the later run `46320451278` (`461ad37`), both narrowing rather than
+widening it: the capital-N `Novatek` literal is genuinely absent while lowercase `novatek` appears once,
+inside the touch controller's device-tree `compatible` string next to `spi` and `huawei,thp` — so the marker
+did not merely move, it changed case with the binding rename — and in that run the `/chosen/unique-chip-id`
+and `/product/camera` rows did not fail at all, leaving only the `random-seed` length as the ADT difference.
+The gate therefore is not even deterministic across runs about which of the explained differences it prints.
+
+## Reproducibility boundary: the payload's embedded kernel
+
+The kernel the payload actually boots is not the `kernel.macho` the run publishes, and this is by design
+rather than corruption. In run `46320451278` the artifact's `kernel.macho` is
+`14e08bb2ce63b0ed6d49f716f4b5851f90c735fbe72fec365ca71d0c8db83dec`, while `EFI/UNIXNU/Payloads/kernel.macho`
+inside `payload.img` is `4dca7e03d79bd61c051a36e4a37b0fbb8b2ff2776e184293075baa525d625317`. Both are
+126,947,328 B and differ in 2,454 bytes across 309 runs, every one of them inside `__TEXT_EXEC`;
+`__DATA_CONST`, the `__PRELINK_*` sections, `__LINKEDIT` and the tail are byte-identical.
+
+`scripts/patch-xnu-entry-probe.py --panic-screen --no-reset` is what changes those bytes: it rewrites two
+4-byte branches — in `_panic` (`0xc080f88`) and `_panic_trap_to_debugger` (`0xb899500`) — to jump into a
+0xac7-byte routine placed in a `__TEXT_EXEC` cave at `0xc119270`, which paints a format string into the
+framebuffer and stops. It does not alter kernel logic.
+
+Re-running that patch here does **not** reproduce the embedded bytes: with the same script (md5
+`a016c6f3…`), the same `xnu-panic-screen.c` (md5 `524d0863…`), the same arguments recorded in the build log
+and the same input kernel, this host's clang 18.1.3 produced `e59e044db06830b1a48f37dd6082650377167680a500ebe98c4d2e0ee782277c`.
+The residual is 2,312 bytes across 250 runs, and it too lies entirely inside that 0xac7-byte block; outside
+it the two kernels are byte-identical, and the cave base, all four branch sites and the stage-1/stage-2
+colour writes match. Two consecutive local runs agree with each other, so the local result is deterministic:
+the difference is code generation by two different clang versions, not a different input, argument or
+random seed.
+
+The boundary to record is therefore narrower than "the payload is not reproducible" and wider than nothing:
+**the board's source, arguments and payload layout are reproducible; the embedded kernel's bytes are not,
+because a C translation unit is compiled at payload-build time by whatever clang the host has.** Any future
+check that compares payload kernels across machines must expect this and compare the patched routine's
+semantics, not its bytes.
+
+## What this round did not do
+
+Nothing was flashed from this evidence: the read-only `pdphy` probe landed in `461ad37` and its payload
+exists (`9960c342c6c2068d885820bb36fec3af7887dbfd21689ae17311ad6aaf0bec6c`), but flashing it requires the
+tablet in fastboot and this host cannot move it there without a manual key combination. The block's
+behaviour — whether `msgcfg`/`txctl`/`enctl` answer at all — is still unmeasured, and no PD contract was
+negotiated, requested or claimed.
