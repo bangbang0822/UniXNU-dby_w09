@@ -1658,16 +1658,29 @@ same two zeroes: `DbyBattery: pd tx-latch at=after-poke rt=0x00 lat=0x00`.
 
 ### K3. What the frame is: one header, two objects, and arithmetic that leaves nothing to taste
 
-`data=61252c910108ded00200` is ten bytes, which fits exactly: a two-byte header and two eight-byte data
-objects. Header `0x2561`, little endian `61 25`:
+`data=61252c910108ded00200` is ten bytes, which fits exactly: a two-byte header and two four-byte data
+objects (eight bytes of objects). Header `0x2561`, little endian `61 25`:
 
 | field | expression | value | reading |
 | --- | --- | --- | --- |
 | object count | `(0x2561 >> 12) & 7` | `2` | two data objects, 2 + 8 = 10 bytes |
 | MessageID | `(0x2561 >> 9) & 7` | `2` | the *source's* own counter, not an echo of ours |
-| power role | `(0x2561 >> 8) & 1` | `0` | the peer is the **Source** |
+| power role | `(0x2561 >> 8) & 1` | `1` | bit 8 is Port Power Role, `0` = Sink / `1` = Source, so the peer is the **Source** |
 | specification revision | `(0x2561 >> 6) & 3` | `1` | PD 2.0 |
 | message type | `0x2561 & 0x1f` | `1` | **`Source_Capabilities`** |
+
+**Correction, 2026-12-01.** This table first printed the power role as `0` while claiming in the same row
+that the peer was the Source, and it was wrong twice: `0x2561 >> 8 = 0x25` ends in `1`, so the bit is `1`
+and not `0`; and header bit 8 is the Port Power Role, defined `0` = Sink / `1` = Source in the PD
+specification, so `1` is the value that carries the reading. The corrected expression is
+`pwr = (0x2561 >> 8) & 1 = 1` → the peer is the Source. The conclusion is unchanged — so are the two PDO
+decodes, the Apple 20 W identification and the RDO in K8 — because what the wrong bit broke was the
+evidence and not the result: a reader who applied this document's own `0 = Sink / 1 = Source` rule to the
+old `0` would have concluded the far end was a Sink and had reason to distrust the whole decode. The other
+four header fields were recomputed in the same pass and are correct as printed: object count `2`,
+MessageID `2`, revision `1`, type `1`. The object size in the sentence above the table was corrected in the
+same pass for the same reason: a PD data object is four bytes, so two of them are the eight bytes that make
+the frame ten, and the sentence first read `two eight-byte data objects`, which would have been eighteen.
 
 The MessageID is worth its own sentence because it is the mistake J1 removed: `2` is the source's next
 transmission number, and a sink that matched it against the id of its own `Get_Source_Cap` would have read
