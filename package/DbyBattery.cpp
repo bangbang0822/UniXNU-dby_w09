@@ -1443,7 +1443,7 @@ class DbyBattery : public IOPMPowerSource {
         // stale FIFO bytes stage A took and sent is 1 when stage B's poll saw a latched frame; the
         // three sizes are how many FIFO bytes each take actually read, which can be fewer than the size
         // byte promised when a read stops answering.
-        unsigned cfg = 0xffu, en = 0xffu, filter = 0xffu;
+        uint8_t cfg = 0xffu, en = 0xffu, filter = 0xffu;
         int resid = 0, sent = 0, rxSize = -1;
         unsigned rxStatus = 0xffu, rxBytes = 0;
         int stage = 1, rc = 0;
