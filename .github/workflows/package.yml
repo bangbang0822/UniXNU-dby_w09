@@ -137,13 +137,22 @@ jobs:
             echo "key=bootstrap-v2-no-seed-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          device=$(git -C ../device rev-parse HEAD)
+          # The bootstrap pass compiles XNU from the core checkout with this board's build script,
+          # patch series, bootstrap defconfig and kernel arguments. It does not read package/, so
+          # keying this cache on the device commit made every driver edit - a few lines in one .cpp -
+          # throw away a fifty-five minute bootstrap. The key now hashes only the board trees the pass
+          # actually consumes; a change under patches/, scripts/, configs/ or board.toml still
+          # invalidates it, and a change under package/ no longer does.
+          board_bootstrap=$( { git -C ../device rev-parse HEAD:configs; \
+                               git -C ../device rev-parse HEAD:patches; \
+                               git -C ../device rev-parse HEAD:scripts; \
+                               git -C ../device rev-parse HEAD:board.toml; } | shasum -a 256 | cut -d' ' -f1 )
           core=$(git rev-parse HEAD)
           uefi=$(git -C ../uefi-dby_w09 rev-parse HEAD)
           defconfig=$(shasum -a 256 ../device/configs/dby_w09_bootstrap_defconfig | cut -d' ' -f1)
           helper=$(shasum -a 256 scripts/build-owner-systemos-policy.py | cut -d' ' -f1)
           seed_inputs=$(cat "$seed" "$inputs" | shasum -a 256 | cut -d' ' -f1)
-          key="bootstrap-v2-${OS_PROFILE}-${device:0:16}-${core:0:16}-${uefi:0:16}-${defconfig:0:16}-${helper:0:16}-${seed_inputs:0:16}"
+          key="bootstrap-v3-${OS_PROFILE}-${board_bootstrap:0:16}-${core:0:16}-${uefi:0:16}-${defconfig:0:16}-${helper:0:16}-${seed_inputs:0:16}"
           printf 'seed-ready=true\nkey=%s\n' "$key" >> "$GITHUB_OUTPUT"
           echo "bootstrap cache key: $key"
       - uses: actions/cache/restore@v4
