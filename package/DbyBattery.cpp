@@ -65,6 +65,14 @@
 //   1000-byte command-line cap in core/scripts/unixnu/payload.py:35 — see board.toml's comment on the
 //   argument for the byte count.
 //
+//   `dby-pd=1` is a second gate, parsed separately and deliberately narrower than the tier above, and
+//   it is the only thing in this file that enables the PD PHY (USID 2 peripheral 0x17, window 0x1700).
+//   It writes EN_CONTROL 0x46 twice in the vendor's own pd_phy_open() order - clear CONTROL_ENABLE,
+//   then set it - reads the byte back after each write, and then only polls RX_ACKNOWLEDGE 0x4B for a
+//   waiting token. No TX register is written (0x42, 0x44, 0x60, 0x62), so no PD message is ever sent,
+//   and MSG_CONFIG 0x40 is never rewritten, so the PD 2.0 sink configuration the firmware left stands.
+//   Absent or 0, that window is not written at all and the boot reads exactly like the 2026-11-30 probe.
+//
 // WHERE THE RESULT IS VISIBLE
 //   native_battery_stats[16], the official ABI, is what powerd and the IORegistry consumers read.
 //   The array does have the official printer in this image, and that was re-measured on 2026-11-14:
@@ -139,11 +147,12 @@ namespace {
 // PM8150B (USID 2) is reachable only through the SPMI PMIC arbiter. The windows are verbatim from
 // arch/arm64/boot/dts/vendor/qcom/kona.dtsi:3523-3529: "core" 0x0c440000 +0x1100,
 // "chnls" 0x0c600000 +0x2000000, "obsrvr" 0x0e600000 +0x100000, "intr" 0x0e700000 +0xa0000,
-// "cnfg" 0x0c40a000 +0x26000. `chnls`, the request-side engine, stays unmapped while this service
-// only reads: with dby-battery=1 every word this file sends carries a read opcode. Under
-// dby-battery=2 it maps at most TWO channels of it - the USBIN input block and the MISC block, the
-// only two peripherals the vendor's own input-current path writes - and each only after the
-// ownership table says this EE holds that channel's write path.
+// "cnfg" 0x0c40a000 +0x26000. `chnls`, the request-side engine, stays unmapped unless a write tier
+// asks for it: with dby-battery=1 every word this file sends carries a read opcode. Under
+// dby-battery=2 it maps the USBIN input block and the MISC block, the two peripherals the vendor's own
+// input-current path writes; under dby-pd=1 it also maps the PD PHY block, because enabling that block
+// is a write. Three windows at most, and each only after the ownership table says this EE holds that
+// channel's write path.
 constexpr uint64_t kCoreBase = 0x0C440000ull, kCoreSize = 0x1100ull;   // kona.dtsi:3484
 constexpr uint64_t kCnfgBase = 0x0C40A000ull;
 // The DT declares 0x26000 for cnfg (kona.dtsi:3488); the ownership table read here ends at
@@ -209,7 +218,8 @@ constexpr uint32_t kPpidDcdc = (kPmicUsid << 8) | 0x11u;      // 0x211 DCDC (smb
 constexpr uint32_t kPpidFgSoc = (kPmicUsid << 8) | 0x40u;     // 0x240 fg-batt-soc
 constexpr uint32_t kPpidFgInfo = (kPmicUsid << 8) | 0x41u;    // 0x241 fg-batt-info
 // AICL_CMD_REG is MISC_BASE 0x1600 + 0x44 (smb5-reg.h:14 and :528), so the peripheral that carries
-// it is USID 2's 0x16. It is the second - and last - peripheral this file is allowed to write.
+// it is USID 2's 0x16. It is the second of the three peripherals this file is allowed to write; the
+// third is the PD PHY at 0x17, behind its own dby-pd gate and with a one-register write set.
 constexpr uint32_t kPpidMisc = (kPmicUsid << 8) | 0x16u;      // 0x216 MISC (AICL_CMD_REG lives here)
 // TYPEC_BASE is 0x1500 (smb5-reg.h:16), so the sink-status byte is USID 2's 0x15 + 0x06
 // (TYPE_C_SNK_STATUS_REG, smb5-reg.h:352).  It is read, never written: the first thing
@@ -225,15 +235,37 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 // the upstream one (qcom_pmic_typec_pdphy.c) use the same offsets from that base, so the numbers
 // are not a guess; what is still unproven is that this unit's firmware drove the block at all.
 //
-// Only three bytes are read, and the choice is deliberate. 0x40 MSG_CONFIG is the byte the
-// upstream driver reads and rewrites (spec revision in bits 1:0, power role bit 2, data role
-// bit 3), so a read is known harmless. 0x44 TX_CONTROL is read back by the upstream driver as a
-// delay. 0x46 EN_CONTROL tells whether anything enabled the block. 0x48/0x4A only mean something
-// inside the message interrupts, 0x4B RX_ACKNOWLEDGE is the token the driver clears by writing 0
-// and this file has no proof a read leaves that token alone, and 0x60/0x62/0x80 are the FIFO
-// window whose reads can move a pointer. None of those are touched.
-constexpr uint32_t kPpidPdphy = (kPmicUsid << 8) | 0x17u;    // 0x217 PD PHY (read only)
+// Only three bytes are read by the census probe, and the choice is deliberate. 0x40 MSG_CONFIG is the
+// byte the upstream driver reads and rewrites (spec revision in bits 1:0, power role bit 2, data role
+// bit 3), so a read is known harmless. 0x44 TX_CONTROL is read back by the upstream driver as a delay.
+// 0x46 EN_CONTROL tells whether anything enabled the block. 0x48/0x4A only mean something inside the
+// message interrupts, and 0x60/0x62/0x80 are the FIFO window whose reads can move a pointer. None of
+// those are touched by the probe.
+//
+// `dby-pd=1` (owner authorisation 2026-11-30) widens that list by exactly one write and one read, and
+// the list below is the complete set of bytes this file may ever touch in this window:
+//   read  0x40 MSG_CONFIG       the census only; never written, so the role bits stay the firmware's.
+//   read  0x44 TX_CONTROL       the census only; never written.
+//   read  0x46 EN_CONTROL       before the enable, and after each of the two stores.
+//   write 0x46 EN_CONTROL       dby-pd=1 only, two store values and no others: the byte with
+//                               CONTROL_ENABLE cleared (the driver's `0x46 = 0` step, kept as a
+//                               read-modify-write because the other seven bits are not ours to name),
+//                               then the same byte with bit 0 set (CONTROL_ENABLE).
+//   read  0x4B RX_ACKNOWLEDGE   dby-pd=1 only, bit 0 = RX_BUFFER_TOKEN, "a message is waiting". The
+//                               driver CONSUMES the token by writing 0 after it has taken the message;
+//                               this file reads it and never writes it, which is why it can be polled.
+// Everything else is out of bounds by construction. 0x42 TX_SIZE, 0x44 TX_CONTROL and 0x60/0x62
+// TX_BUFFER_HDR are the transmit side: a byte written there is a PD message on CC, and this file has no
+// negotiation to send. 0x48 RX_SIZE and 0x4A RX_STATUS only mean something inside the message
+// interrupts, which this service does not own. 0x4C FRAME_FILTER and 0x4E BIST configure a receiver
+// policy that does not exist here. 0x80 RX_BUFFER is the FIFO body and reading it moves the read
+// pointer, i.e. it would destroy the very message the token poll is waiting for.
+constexpr uint32_t kPpidPdphy = (kPmicUsid << 8) | 0x17u;    // 0x217 PD PHY
 constexpr uint8_t kAdPdMsgConfig = 0x40u, kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
+constexpr uint8_t kAdPdRxAcknowledge = 0x4Bu;
+constexpr uint8_t kPdEnControlEnableBit = 0u, kPdRxBufferTokenBit = 0u;
+// What dby-pd=1 buys: 32 polls of the token at 100 ms apart, so 3.2 s at most, once per boot.
+constexpr unsigned kPdWatchPolls = 32u, kPdWatchMs = 100u;
 
 // Register addresses inside those blocks, each the vendor macro with its block base folded in.
 // MSOC and its copy: fg-util.c:859-910, where the vendor refuses a disagreeing pair. VBAT and VBAT_CP:
@@ -549,8 +581,12 @@ class DbyBattery : public IOPMPowerSource {
     // ladder has not run, -1 means every spelling failed. Zero-initialising it would skip the ladder.
     int wForm = -2;
     bool rwTried = false;
-    IOMemoryMap *rwMapUsb = nullptr, *rwMapMisc = nullptr;
-    volatile uint32_t *rwUsb = nullptr, *rwMisc = nullptr;
+    IOMemoryMap *rwMapUsb = nullptr, *rwMapMisc = nullptr, *rwMapPdphy = nullptr;
+    volatile uint32_t *rwUsb = nullptr, *rwMisc = nullptr, *rwPdphy = nullptr;
+    // dby-pd: parsed in startService(), consumed by pdphyListen() exactly once and never again. Two
+    // flags rather than one because "the gate is open" and "the one-shot has already run" are different
+    // facts to a reader, and the second is what keeps a retried startService() from toggling 0x46 twice.
+    bool pdListen = false, pdWatched = false;
     // Per-APID write owner, from the ownership table census() already reads: 0xff when the table did
     // not answer. spmi-pmic-arb.c will not issue a write on a channel this EE does not own (:1007-
     // 1011) and neither will this file.
@@ -653,13 +689,15 @@ class DbyBattery : public IOPMPowerSource {
         return writeByte(ppid, address, next, s);
     }
 
-    // The two windows, mapped once, here, and only under dby-battery=2. The offset arithmetic is the
-    // vendor's (0x10000 * apid, spmi-pmic-arb.c:1013) and the ownership test is the -EPERM at :1007-
-    // 1011 moved in front of the map: a channel another EE owns is not even asked for.
+    // The three windows, mapped once, here, and only under a write gate: dby-battery=2 for the two
+    // input-current blocks, dby-pd=1 for the PD PHY. The offset arithmetic is the vendor's
+    // (0x10000 * apid, spmi-pmic-arb.c:1013) and the ownership test is the -EPERM at :1007-1011 moved
+    // in front of the map: a channel another EE owns is not even asked for. The third pass costs one
+    // mapping and one row; it writes nothing itself, so it cannot enable anything on its own.
     void openWriteChannels(Sample &s) {
         rwTried = true;
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            const uint32_t ppid = pass == 0 ? kPpidUsb : kPpidMisc;
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            const uint32_t ppid = pass == 0 ? kPpidUsb : (pass == 1 ? kPpidMisc : kPpidPdphy);
             const unsigned periph = ppid & 0xffu;
             if (periph >= kApidTable || apid[periph] < 0) continue;
             // 512 channels of 0x10000 are exactly the chnls window the dts describes
@@ -675,11 +713,11 @@ class DbyBattery : public IOPMPowerSource {
                       ppid, static_cast<unsigned>(writeEe[periph]), kOwnEe);
                 continue;
             }
-            IOMemoryMap **keep = pass == 0 ? &rwMapUsb : &rwMapMisc;
+            IOMemoryMap **keep = pass == 0 ? &rwMapUsb : (pass == 1 ? &rwMapMisc : &rwMapPdphy);
             volatile uint32_t *w = mapWindow(kChnlsBase + kRwStride *
                                                     static_cast<uint64_t>(apid[periph]),
                                              kChnlsSize, keep);
-            if (pass == 0) rwUsb = w; else rwMisc = w;
+            if (pass == 0) rwUsb = w; else if (pass == 1) rwMisc = w; else rwPdphy = w;
             kprintf("DbyBattery: rw channel ppid=0x%x apid=%d at 0x%x %s\n", ppid, apid[periph],
                   static_cast<unsigned>(kChnlsBase + kRwStride * static_cast<uint64_t>(apid[periph])),
                   w ? "mapped" : "did not map");
@@ -1080,10 +1118,124 @@ class DbyBattery : public IOPMPowerSource {
         }
     }
 
-    // Which request channel this peripheral's writes go through: USBIN and MISC are the only two
-    // this file ever names, and each has its own window because each has its own APID.
+    // Which request channel this peripheral's writes go through: USBIN, MISC and the PD PHY are the
+    // only three this file ever names, and each has its own window because each has its own APID.
+    // Everything that is neither of the last two still lands in the USBIN window on purpose: that is
+    // the arm rwWindow() was written for, so the ICL path keeps the exact channel it had before, and a
+    // PPID that is not MISC cannot be re-pointed at the PD PHY by accident.
     volatile uint32_t *rwWindow(uint32_t ppid) const {
-        return ppid == kPpidMisc ? rwMisc : rwUsb;
+        if (ppid == kPpidMisc) return rwMisc;
+        if (ppid == kPpidPdphy) return rwPdphy;
+        return rwUsb;
+    }
+
+    // ---- dby-pd=1: enable the PD PHY and watch it, without ever sending a frame --------------------
+    //
+    // Why this cannot change the charging contract, which is the first question the write deserves.
+    // Enabling the sink PHY only lets the block RECEIVE. In USB-PD the source states its capabilities
+    // in Source_Capabilities and the port contract becomes the requested PDO only when the sink answers
+    // with a Request, which the source confirms with Accept and then PS_RDY. A sink that never sends a
+    // Request leaves the source at its default 5 V contract, so a firmware-set VBUS is untouched by
+    // this function: no transmit register is written here (TX_SIZE 0x42, TX_CONTROL 0x44,
+    // TX_BUFFER_HDR 0x60/0x62), and RX_ACKNOWLEDGE 0x4B is read and never written, so not even the
+    // token that would free the receive buffer is consumed.
+    //
+    // The two 0x46 stores are pd_phy_open()'s own values, in its order: the driver clears the byte and
+    // then sets CONTROL_ENABLE (drivers/usb/pd/qpnp-pdphy.c). The three other steps of that open
+    // sequence are deliberately not reproduced, and each for its own reason: 0x40 MSG_CONFIG already
+    // holds this unit's PD 2.0 sink role and rewriting it would be a configuration change nobody asked
+    // for, 0x4C FRAME_FILTER is receiver policy for a TCPM this image does not have, and 0x4B = 0 is
+    // the acknowledgement of a message this file has not taken.
+    //
+    // The enable is NOT restored to 0 at the end, and that is a decision rather than an omission. A
+    // boot with this gate off still leaves enctl=0x00 (measured 2026-11-30), so a boot with it on has to
+    // differ; restoring it would toggle the block 0 -> 1 -> 0 every boot, which is the re-arm churn the
+    // watch exists to avoid and would also drop a receiver that a later round may want to keep. The
+    // block is left enabled so that the next thing to look at it sees the same receiver this poll saw.
+    //
+    // Every failure answers with a number instead of returning quietly: writeByte()'s 0..5 are its own
+    // ladder's verdicts (1 no APID, 2 not this EE's channel, 3 no window, 4 never DONE, 5 every spelling
+    // refused) and readByte()'s are the Why enum. A byte that did not answer makes token -1 rather than
+    // 0, because "no message arrived" and "the token could not be read" are different facts.
+    void pdphyListen(Sample &s) {
+        if (pdWatched) return;
+        pdWatched = true;
+        const unsigned periph = kPpidPdphy & 0xffu;
+        if (periph >= kApidTable || apid[periph] < 0) {
+            kprintf("DbyBattery: pdphy enable refused: apid=-1 (peripheral 0x%02x unmapped)\n", periph);
+            return;
+        }
+        if (writeEe[periph] != kOwnEe) {
+            kprintf("DbyBattery: pdphy enable refused: write ee=%u is not this EE's %u\n",
+                  static_cast<unsigned>(writeEe[periph]), kOwnEe);
+            return;
+        }
+        uint8_t cur = 0;
+        Why w = readByte(kPpidPdphy, kAdPdEnControl, &cur, s);
+        if (w != kWhyOk) {
+            kprintf("DbyBattery: pdphy enable stopped: read enctl why=%d\n", static_cast<int>(w));
+            return;
+        }
+        const uint8_t off = static_cast<uint8_t>(cur & ~(1u << kPdEnControlEnableBit));
+        int rc = writeByte(kPpidPdphy, kAdPdEnControl, off, s);
+        if (rc != 0) {
+            kprintf("DbyBattery: pdphy enable stopped: write enctl=0x%02x rc=%d\n",
+                  static_cast<unsigned>(off), rc);
+            return;
+        }
+        uint8_t cleared = 0;
+        w = readByte(kPpidPdphy, kAdPdEnControl, &cleared, s);
+        if (w != kWhyOk) {
+            kprintf("DbyBattery: pdphy enable stopped: read-back of enctl=0x%02x why=%d\n",
+                  static_cast<unsigned>(off), static_cast<int>(w));
+            return;
+        }
+        if (cleared & (1u << kPdEnControlEnableBit)) {
+            kprintf("DbyBattery: pdphy enable stopped: enctl kept 0x%02x, CONTROL_ENABLE would not clear\n",
+                  static_cast<unsigned>(cleared));
+            return;
+        }
+        const uint8_t on = static_cast<uint8_t>(cleared | (1u << kPdEnControlEnableBit));
+        rc = writeByte(kPpidPdphy, kAdPdEnControl, on, s);
+        if (rc != 0) {
+            kprintf("DbyBattery: pdphy enable stopped: write enctl=0x%02x rc=%d\n",
+                  static_cast<unsigned>(on), rc);
+            return;
+        }
+        uint8_t now = 0;
+        w = readByte(kPpidPdphy, kAdPdEnControl, &now, s);
+        if (w != kWhyOk) {
+            kprintf("DbyBattery: pdphy enable stopped: read-back of enctl=0x%02x, enable write why=%d\n",
+                  static_cast<unsigned>(on), static_cast<int>(w));
+            return;
+        }
+        if (!(now & (1u << kPdEnControlEnableBit))) {
+            kprintf("DbyBattery: pdphy enable stopped: enctl=0x%02x, CONTROL_ENABLE did not stick\n",
+                  static_cast<unsigned>(now));
+            return;
+        }
+        // Listening, and nothing else. The only byte read in this loop is 0x4B, whose RX_BUFFER_TOKEN
+        // bit is set by the block when a message has been received; the vendor driver clears it by
+        // writing 0 after take_msg(), so a read leaves the message where it is. 0x48 RX_SIZE, 0x4A
+        // RX_STATUS and the FIFO body at 0x80 are not read: the first two are only meaningful inside
+        // the message interrupts this service does not own, and a FIFO read moves the read pointer.
+        int token = 0;
+        unsigned polls = 0;
+        while (polls < kPdWatchPolls) {
+            uint8_t ack = 0;
+            const Why aw = readByte(kPpidPdphy, kAdPdRxAcknowledge, &ack, s);
+            ++polls;
+            if (aw != kWhyOk) {
+                token = -1;    // unknown, not "no message": the reason is on the next row
+                kprintf("DbyBattery: pdphy watch: read 0x4b why=%d at poll %u\n",
+                      static_cast<int>(aw), polls);
+                break;
+            }
+            if (ack & (1u << kPdRxBufferTokenBit)) { token = 1; break; }
+            if (polls < kPdWatchPolls) IOSleep(kPdWatchMs);
+        }
+        kprintf("DbyBattery: pdphy enable cur=0x%02x now=0x%02x token=%d polls=%u\n",
+              static_cast<unsigned>(cur), static_cast<unsigned>(now), token, polls);
     }
 
     // One byte of one USID-2 peripheral, and the reason it did not come back.
@@ -1716,7 +1868,8 @@ class DbyBattery : public IOPMPowerSource {
         // not grow a transaction per cycle. A byte that does not answer prints -1 and its reason,
         // never 0: an unanswered register is unknown, and this file has no basis to pretend
         // otherwise. The three bytes are the ones whose reads are known harmless; see the note at
-        // the constants for why RX_STATUS, RX_ACKNOWLEDGE and the FIFO window are excluded.
+        // the constants for why RX_STATUS, the FIFO window and (outside the dby-pd=1 watch) the
+        // RX_ACKNOWLEDGE token are excluded. This probe stays three bytes whatever that gate says.
         {
             Sample probe = {};
             static const uint8_t kPdRegs[3] = {kAdPdMsgConfig, kAdPdTxControl, kAdPdEnControl};
@@ -1768,12 +1921,34 @@ public:
         // dby-battery=2 is the write tier. The owner's instruction of 2026-11-06 was explicit about
         // its boundary: raising the input current limit through the PMIC's charger configuration is
         // allowed, inventing a mechanism is not - so every register, bit, value, order and rollback
-        // state above is quoted from this tablet's own kernel tree, and =1 still means this file
-        // writes nothing and maps no request channel at all.
+        // state above is quoted from this tablet's own kernel tree, and =1 still means this tier writes
+        // nothing and maps no request channel. The one separate exception is the PD PHY gate below
+        // (dby-pd, owner authorisation of 2026-11-30), which is not part of that tier and does not widen
+        // it: two stores to one register, one poll, and no PD message.
         unsigned tier = 0;
         PE_parse_boot_argn("dby-battery", &tier, sizeof tier);
         iclWrite = tier >= 2;
         kprintf("DbyBattery: tier=%u writes=%d\n", tier, iclWrite ? 1 : 0);
+        // dby-pd is a second gate rather than a tier, and the difference is deliberate: it is not a
+        // wider licence to write this PMIC, it is the one owner-authorised exception to the read-only
+        // rule for the PD PHY (2026-11-30), and it buys two stores to EN_CONTROL 0x46 and one poll of
+        // the RX token. It is parsed here, beside the argument it extends, so a reader sees both
+        // decisions on one screen; absent or 0 leaves the 0x1700 window exactly as the probe found it,
+        // which is what every boot before this round was.
+        unsigned pd = 0;
+        PE_parse_boot_argn("dby-pd", &pd, sizeof pd);
+        pdListen = pd >= 1;
+        kprintf("DbyBattery: pd=%u pdphy_watch=%d\n", pd, pdListen ? 1 : 0);
+        // The one-shot runs on THIS thread, before the timers are armed, and both halves of that are
+        // on purpose. It can sleep up to kPdWatchPolls * kPdWatchMs = 3.2 s, and the two timers run on
+        // the default IOKit work loop, which every other driver shares - the same loop this file was
+        // already fixed once for holding (see kPolls). The caller here is the boot path that called
+        // census(), so the cost is paid once, before the first sample, and only on a boot whose owner
+        // asked for the watch. The tallies of this probe land in `watch`, never in a published sample.
+        if (pdListen) {
+            Sample watch = {};
+            pdphyListen(watch);
+        }
         timer->setTimeoutMS(kFirstMs);
         // After the first full cycle, so the first publish is still the one that carries the gauge.
         statusTimer->setTimeoutMS(kFirstMs + kStatusMs);

@@ -26,9 +26,10 @@ regression baseline no longer describes the tree. It changes no code, no baselin
   `qcom,default-sink-caps = <0x1388 0x7d0 0x2328 0x5dc>`: 5000 mV / 2000 mA and 9000 mV / 1500 mA. That
   is a declaration, not a runtime contract — no Source_Capabilities, RDO, Accept or PS_RDY has been
   observed on this device.
-- What is measured on the device is the block's *existence and this EE's write permission*, not its
-  behaviour: not one register at `0x1700` has been read on this board, and no PD policy exists. The plan
-  gains an owner; it does not gain a contract.
+- What is measured on the device is the block's *existence, this EE's write permission and three of its
+  bytes*: `msgcfg`, `txctl` and `enctl` were read on 2026-11-30 and answered `0x01`, `0x00` and `0x00`
+  (see the last section), so the block is a configured PD 2.0 sink that was never enabled. No PD policy
+  exists in this image. The plan gains an owner and a readable block; it does not gain a contract.
 - The 7 pre-flash gate FAILs of run `46312249201` are explained one by one below. None of them is an
   artifact regression; the baseline files date from the 2026-11-08/09 accepted boot. No baseline was
   re-recorded, because re-recording needs a boot that reaches the desktop.
@@ -220,12 +221,14 @@ one node with two `reg` entries), and on which peripheral carries the Type-C int
 
 ## What is still not evidence
 
-1. **A definition is not a measurement.** Every word above about `0x1700` describes what Qualcomm's and
-   Huawei's device trees say the block is. Nothing on this board has read a byte from it, so the remaining
-   gaps are exactly three and no wider: (i) not one register of the `0x1700` block has been read on the
-   device; (ii) this host holds the tablet's device tree only as the DTBO binary — no DT *source*, and the
-   decompiled tree was not kept; (iii) the image's own ADT (`dts/dby_w09.dts`) contains no pm8150b Type-C
-   or PD-PHY node, so the kernel is told nothing about the block.
+1. **A definition is not a measurement — but three bytes since were.** Every word above about `0x1700`
+   describes what Qualcomm's and Huawei's device trees say the block is; on 2026-11-30 three of its bytes
+   were also read on this tablet (`msgcfg`, `txctl`, `enctl`), which is recorded in the last section. The
+   gaps that remain are exactly three and no wider: (i) only those three offsets have been read, and
+   nothing about the message path (`0x48`/`0x4A`/`0x4B`) or the FIFO window is measured; (ii) this host
+   holds the tablet's device tree only as the DTBO binary — no DT *source*, and the decompiled tree was
+   not kept; (iii) the image's own ADT (`dts/dby_w09.dts`) contains no pm8150b Type-C or PD-PHY node, so
+   the kernel is told nothing about the block.
 2. **The register map is now known, and it agrees with mainline.** The vendor binding `qcom,qpnp-pdphy`
    is implemented by `drivers/usb/pd/qpnp-pdphy.c`, whose twelve offsets from `0x1700` are identical to
    mainline's `qcom_pmic_typec_pdphy.c` (see the structural section above). The census proves the
@@ -254,13 +257,14 @@ table is 5 V/2 A plus 9 V/1.5 A. That table caps a defensible fixed-PD request a
 
 What does not change, and is the reason this round stops where it does:
 
-- No register on `0x1700` has been read. The offsets are now known with a citation, so the step after this
-  document is a single step: run a read-only probe at base `0x1700` on a `dby-battery=1` payload so the boot
-  itself is write-free. The probe stays on `0x40`, `0x44` and `0x46` — a byte the drivers read themselves, a
-  byte they read back, and the enable state — and deliberately does not touch `0x48`/`0x4A` (only meaningful
-  inside the message interrupts), `0x4B` (the token the driver clears by writing zero, with no proof that a
-  read leaves it alone) or the FIFO window `0x60`/`0x62`/`0x80` (reads can move a pointer). Reading an
-  unknown offset in a block like this can consume state instead of observing it.
+- Three of the block's bytes have since been read (`msgcfg=0x01`, `txctl=0x00`, `enctl=0x00`, all
+  answering), so the offsets are confirmed by a measurement rather than only by a citation. What the read
+  does not buy is a contract: the block is a configured PD 2.0 sink that has never been enabled, no
+  Source_Capabilities/RDO/Accept/PS_RDY has been observed, and enabling it is a write this record is only
+  now authorized to make. `0x48`/`0x4A` (meaningful only inside the message interrupts), `0x4B` (the token
+  the driver clears by writing zero, with no proof a read leaves it alone) and the FIFO window
+  `0x60`/`0x62`/`0x80` (reads can move a pointer) stay unread, because reading an unknown offset in a
+  block like this can consume state instead of observing it.
 - Success for that probe is every byte answering with `why=ok`, and `msgcfg` reporting a spec revision and
   role rather than an all-ones or all-zeros default; a `why` other than ok means this EE's ownership differs
   from the vendor's and the plan stops there. The probe prints the failure reason per byte and never a zero
@@ -287,7 +291,7 @@ Run `46312249201` (checked out `38fcdfd1670aef43eaae76aee63d50638c19a86e`, `runl
 | `payload 输入 trust_cache_sha256 与基线一致` | per-run input. The owner trust key and the addon CDHash are generated each run; baseline pins `400d5667…` (`scripts/regression-baseline.json:67`), this run produced `0f16008c…`. |
 | `payload 输入 gpu_addon_sha256 与基线一致` | same; baseline `a267725c…` (`:68`) vs run `d69b8e98…`. |
 | `payload 输入 data_ramdisk_sha256 与基线一致` | same; baseline `423d4000…` (`:69`) vs run `3071d9c3…` (a new Data seed). |
-| `ADT 与已验收启动只差 /chosen random-seed 长度 15020 != 14736` | three differences, all explained: `/chosen/random-seed` 64 B -> 256 B (`+192`; core `scripts/unixnu/devicetree.py:308-309` writes `os.urandom(256)` and its comment records that xnu-12377 panics with fewer), the `/product/camera` node (`+92`; `board.toml:948` `[adt.product.camera.u32] flash = 1`, which the 2026-11-08 accepted boot obviously cannot contain), and `/chosen/unique-chip-id`, whose value is a build input (a CI secret) and whose length does not change. `+284 = +192 + 92`, no other difference. |
+| `ADT 与已验收启动只差 /chosen random-seed 长度 15020 != 14736` | three differences, all explained: `/chosen/random-seed` 64 B -> 256 B (`+192`; core `scripts/unixnu/devicetree.py:308-309` writes `os.urandom(256)` and its comment records that xnu-12377 panics with fewer), the `/product/camera` node (`+92`; `board.toml:957` `[adt.product.camera.u32] flash = 1`, which the 2026-11-08 accepted boot obviously cannot contain), and `/chosen/unique-chip-id`, whose value is a build input (a CI secret) and whose length does not change. `+284 = +192 + 92`, no other difference. |
 
 The baseline is dated: `scripts/regression-baseline.json:72` says the accepted boot is 2026-11-08
 (`ord203`) with the three carriers re-recorded on 2026-11-09 for run 42504049040, and
@@ -492,3 +496,98 @@ None of this was measured on the tablet, and it claims nothing about behaviour: 
 stock image and of the drivers that consume the same declarations. What it buys is that two future
 rounds are pre-answered — a plan needing the ADC must budget a configuration write at `0x42`–`0x47`,
 and a plan needing port type must find a source outside this device tree.
+
+## First read of the PD PHY registers
+
+The sections above stopped at a plan: they fixed the three offsets a read-only probe may touch, the failure
+reason each byte must print instead of a zero, and what would count as success. That probe has now run on
+the tablet, so `0x1700` has a register reading and the block's behaviour is no longer entirely undeclared.
+Nothing below is a contract, and the two halves stay apart as they do above: what the registers answered,
+and what that does not yet buy.
+
+### The image and the boot
+
+- **Payload** `9960c342c6c2068d885820bb36fec3af7887dbfd21689ae17311ad6aaf0bec6c`, 218,103,808 B, built
+  from commit `461ad37` — the first image whose `DbyBattery` carries the read-only PD PHY probe.
+- **Flash**: to `preload` on device `-s W3VBB22117206180`; `Sending` and `Writing` both answered `OKAY`,
+  5.7 s. The pre-flash readback was `product=kona` and `battery-voltage: 3836`.
+- **Capture**: after `fastboot reboot` COM3 re-enumerated as `1209:316D`, and
+  `C:\Users\BangBang\Desktop\dby-w09-tools\pdphy-131947.log` holds 3,579,150 B. The probe's rows sit near
+  byte offset 11824.
+
+### The reading
+
+Verbatim, including the missing newline that joins the census row to the read row — the capture reads that
+way and it is not edited here:
+
+```
+DbyBattery: usid2map=…,0x15:35/ee=0x00,0x16:36/ee=0x00,0x17:37/ee=0x00,…
+DbyBattery: pdphy apid=37DbyBattery: read opcode=1 sid=0 answered ppid=0x217 addr=0x40
+ msgcfg=0x01 txctl=0x00 enctl=0x00
+```
+
+The read row names its own success: `opcode=1 sid=0 answered ppid=0x217 addr=0x40` records the first read
+that came back, against this window (`0x217` is USID-2 peripheral `0x17`, the PD PHY at `0x1700`), and the
+address it landed on is `msgcfg`. The three bytes print as values rather than as `-1(why=N)`, so all three
+answered `why=ok`: this execution environment's read path to the block works.
+
+| offset | register | value | decode |
+| --- | --- | --- | --- |
+| `0x40` | `msgcfg` | `0x01` | bits[1:0] = `01` → PD specification **2.0**; bit 2 = 0 → `PR = 0`, **sink**; bit 3 = 0 → `DR = 0`, UFP |
+| `0x44` | `txctl` | `0x00` | neither `SEND_MSG` nor `SEND_SIGNAL` set — no message is being transmitted |
+| `0x46` | `enctl` | `0x00` | `CONTROL_ENABLE` clear — **the PHY is not enabled** |
+
+### What the three bytes say
+
+- **`msgcfg = 0x01` is a configuration, not a default.** A revision field of `01` with both role bits
+  clear is the shape of a block that has been told it is a PD 2.0 sink. Something configured it, and this
+  image contains no PD policy engine that would. This is the first byte in the record that says the block
+  was configured rather than merely present.
+- **`txctl = 0x00`** is the quiet state: no message and no signal in flight. It says nothing about
+  capability, only that the transmitter was idle at the moment of the read.
+- **`enctl = 0x00`** is the decisive one and has to be read as expected rather than as a fault: with no PD
+  policy engine in this image, nothing would ever set `CONTROL_ENABLE`, so a set bit here would have been
+  the surprising result. The block is present, addressable, configured — and not running.
+- **Success, against the condition this document set before the flash**: every byte answered `why=ok`, and
+  `msgcfg` reported a specification revision and a power role rather than an all-ones or all-zeros
+  default. The two failures that condition was written to catch — an EE that cannot read the window, and a
+  block that is not there — are both excluded by the row above.
+
+### What this closes, and the contract it still does not produce
+
+In one sentence: **the block exists, the AP can access it, it has already been configured as a PD 2.0 sink,
+and it has never been enabled** — the hardware path is intact and what is missing is software.
+
+Against the plan that is a closure one level deeper than the sections above could reach. P0 of
+`docs/pd-upstream-development-2026-11-28.md` ("identify the PD owner") was answered at the device-tree level
+by naming the window; the register read closes the same question at the register level, because the owner
+is now not only named and readable but observed in a defined state.
+
+It still does not produce a PD contract, and the wording matters: **no `Source_Capabilities`, no `RDO`, no
+`Accept` and no `PS_RDY` has been seen on this device.** A read is not a negotiation. The vendor node's
+5 V/2 A and 9 V/1.5 A sink table stays a declaration and the 13.5 W ceiling it implies stays a ceiling;
+`msgcfg` says what the block was configured as, not what any source offered or what this board accepted.
+
+The step that would move from observation to a port state machine is a write: setting `CONTROL_ENABLE` at
+`0x46`. That write is outside the read-only probe this round was authorized for and outside the ICL-only
+write tier `DbyBattery` runs, so it needs the owner's separate approval. The five prohibitions this area
+records are untouched by everything above.
+
+### The rest of the same capture
+
+Recorded because it is the boot the reading came from, and because none of it is about the PD PHY:
+
+- `DbyBattery: published soc=52 mv=3838 ma=2 plug=1 on=1 en=0 sus=0 st=7` — the gauge's own dictionary
+  from the same boot.
+- `[charger] port=? apsd=ffffffff res=ffffffff il=0 cfg=-1 iclmax=-1 applied=-1 want=-1 flt=-1 susp=0
+  rt=10 stage=7 en=0 ma=983 …` — the port type is still `?`, and APSD and ICL read back as failure
+  values, which is the `usb-thd-bc-12` and undriven-FSA9685 state described above. The row continues past
+  the last field quoted here.
+- `disk1: device is not ready` appears **27,931** times and `launchd` **83** times, so userland again stops
+  after `launchd` because Data is read-only — consistent with the SHLOG-only configuration this payload
+  was built with (no `sheng-data-persist`), and not something the read changed.
+- **3** lines contain `panic`, all of them `debug_log_init: Error!! gPanicBase is still not initialized`
+  and launchd's boot-args line. There is no panic in this capture.
+- `DbyBattery: tier=2 writes=1` — this boot ran the `dby-battery=2` write tier, so the ICL write path was
+  enabled even though the probe's own accesses are reads. The capture is therefore **not** a write-free
+  boot, and it is not offered as evidence about a PMIC that was never written.
