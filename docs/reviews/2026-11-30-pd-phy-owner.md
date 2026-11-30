@@ -380,7 +380,7 @@ reader has to condition a PD decision on `board-id`.
 | `qcom,default-sink-caps` | `<0x1388 0x7d0 0x2328 0x5dc>` | 5000 mV / 2000 mA and 9000 mV / 1500 mA |
 | `vbus-supply` | `qcom,smb5-vbus` (`<0x08>`) | the SMB5 boost vote |
 | `vconn-supply` | `qcom,smb5-vconn` (`<0x09>`) | the SMB5 VCONN switch |
-| `vdd-pdphy-supply` | external label `pm8150_l2`, PM8150L LDO2; the overlay's own slot is `PHANDLE_NONE` (`0xffffffff`) | a reference that lives outside the overlay and is backfilled when it is applied |
+| `vdd-pdphy-supply` | external label `pm8150_l2`, i.e. the base DTB's `rpmh-regulator-ldoa2` / `regulator-pm8150-l2` (`qcom,resource-name = "ldoa2"`, 3.072 V) - **PM8150 LDOA2, not a PM8150L part**: this row said "PM8150L LDO2" until 2026-12-01, and the letter after `ldo` names the PMIC (see H5); the overlay's own slot is `PHANDLE_NONE` (`0xffffffff`) | a reference that lives outside the overlay and is backfilled when it is applied |
 | `phandle` | `<0x19>` | the node's own handle |
 
 Two rows of that table decide the ceiling, and the first is an absence:
@@ -930,7 +930,9 @@ opened the block in `pd_phy_open()`'s order:
   `0x61 = (msgid << 1) & 0x0e`, `TX_SIZE 0x42 = 0x01`, then `TX_CONTROL 0x44 = 0x00`, a 3 ms settle, and
   `0x44 = 0x61` (SEND_MSG bit 0, frame type 0 in bits 3:2, retry 3 in bits 7:5). It then polls `0x4B` 50 times at
   10 ms for an answer, and repeats at most `kPdTxAttempts = 3` times with message ids 0, 1 and 2.
-- **Stage C** listens ten more seconds and prints an unprompted re-send on its own `rx-late` row.
+- **Stage C** listens ten more seconds and prints an unprompted re-send on its own `rx-late` row (that is
+  the `79834d6` shape; the 2026-12-01 round widened the window to sixty seconds, prints one row per frame,
+  re-sends every 8 s and removed the `rx-late` row - see H1).
 
 The write set is closed and is worth stating as a set, because the previous record said it was empty:
 
@@ -960,7 +962,7 @@ Four smaller defects were listed beside it, all P2/P3, and all four are fixed in
 
 1. `pdTakeFrame()`'s `taken` byte count was discarded at both call sites - an unused-variable risk that also threw
    away the one number that says whether a FIFO read stopped early. The `rx` and `rx-late` rows now carry
-   `bytes=%u` beside `size=%d`.
+   `bytes=%u` beside `size=%d` (the `rx-late` row was removed on 2026-12-01; see H1).
 2. The header comment and this document's own prose said the gate sends *exactly ONE* frame. The code sends up to
    three identical control frames (message ids 0/1/2), each with the PHY's own retry-3, and then nothing. Both
    places now say that.
@@ -1019,7 +1021,7 @@ Each of these changes how a row is read, and none of them can be settled on this
    control message; taken as a count, every row prints one byte too few.
 7. **Can the frame provoke the peer?** Whether an unexpected sink-side Get_Source_Cap can push the source into a
    Hard Reset is unknown here, and no row in this file would distinguish it - the only trace would be the source
-   re-attaching, which is what the ten-second tail is for.
+   re-attaching, which is what the tail is for (sixty seconds since 2026-12-01; see H1).
 8. **Did the frame leave the PHY at all?** No transmit register is read back; `sent` says the frame was *stored*,
    and the store's verdict is the arbiter's DONE. A silent row still cannot separate "never transmitted" from
    "transmitted and ignored", which is why question 3 is asked first.
@@ -1027,7 +1029,7 @@ Each of these changes how a row is read, and none of them can be settled on this
    round is for: no Source_Capabilities, RDO, Accept or PS_RDY from this board has been observed, and the answer's
    contents would be the first live capability table to compare against the DT's declared 5 V/2 A and 9 V/1.5 A.
 
-### G5. Where the 15 s is actually spent
+### G5. Where the 65 s is actually spent
 
 The cost is not "the first sample is late", which is how the previous wording read. The chain is synchronous all
 the way into kernel configuration:
@@ -1035,10 +1037,166 @@ the way into kernel configuration:
 `sheng_battery_probe()` (`package/BatteryProbe.cpp:40`) is called by `native_legacy_display_late_probe()`
 (`package/LegacyDisplayProbe.cpp:940`), and `bsd_init.c:1314-1315` calls that function **inside `bsd_autoconf()`**.
 Nothing in the two one-shots yields to the boot: `pdphyListen()` sleeps up to `32 * 100 ms = 3.2 s`,
-`pdphyGetSourceCap()` adds up to `3 * (500 ms + 20 ms) ~= 1.5 s` of frame attempts and `100 * 100 ms = 10 s` of tail.
+`pdphyGetSourceCap()` adds up to `3 * (500 ms + 20 ms) ~= 1.5 s` of frame attempts and `600 * 100 ms = 60 s` of tail
+(ten seconds when this section was written; the 2026-12-01 round widened it, see H1).
 
-So on a boot that passes both gates - and `board.toml` passes `dby-battery=2` and `dby-pd=1` - roughly **15 s of
+So on a boot that passes both gates - and `board.toml` passes `dby-battery=2` and `dby-pd=1` - roughly **65 s of
 wall clock land inside `bsd_autoconf()`**, before the kernel finishes configuring itself, and boot and userland
-startup both move about 15 s later. It is not reported anywhere: nothing times out, nothing fails, and the only
+startup both move about 65 s later. It is not reported anywhere: nothing times out, nothing fails, and the only
 symptom is a tablet that takes longer to reach the desktop. That is the price of the evidence, it is paid once per
 boot, and it is why the observation in G3 is worth having on the very first boot that carries the gate.
+
+## H. The 2026-12-01 round: a sixty-second window and the first read of the interrupt page
+
+This section is appended on the same terms as G: it describes code and offline evidence, not a device
+reading. The change is one file, `package/DbyBattery.cpp`, and it answers a question G leaves open in a way
+G did not anticipate - not by listening differently, but by giving the window enough time for a person to
+produce the event it is waiting for.
+
+### H1. The tail is sixty seconds, and every frame in it gets a row
+
+The window is `kPdTailPolls = 600` polls at `kPdTailMs = 100`, i.e. sixty seconds; the two constants are the
+old `kPdLatePolls`/`kPdLateMs` pair renamed with the count raised from 100. The reason is the experiment and
+not the arithmetic. The last two rounds answered "what is the block" and "does a silent window mean
+anything"; what remains is G4's question 9 - whether the far end speaks PD at all - and the cheapest
+observer of it is a person plugging a charger in after the boot has stopped moving, because attach is one of
+the three events the protocol answers with `Source_Capabilities` (`tcpm.c:4332`, `:5546-5547`) and on this
+tablet the first attach happened in the bootloader, before any of these windows opened. Ten seconds is
+shorter than that experiment; sixty covers an unplug and a replug with room to spare.
+
+Three things changed inside the loop and one is unchanged on purpose:
+
+- A token is taken as soon as it appears and printed with a sequence number and the whole seconds since the
+  window opened - `DbyBattery: pd tail frame#%u at=%us size=%d status=0x%02x bytes=%u data=%s` - then `0x4B`
+  is released with `0` and the polling continues. G1's stage C took the first frame as *the* late frame; a
+  hot-plug inside a minute produces several, and each one is evidence.
+- Every 80 polls (8 s) the same `Get_Source_Cap` is sent again, message id advancing `0..6`
+  (`kPdTailMsgIds = 7`, because the id is three header bits), printed as `pd tail poke#%u at=%us` or
+  `... rc=%d stage=%d`. It is stage B's `pdSendFrame()`, so no register is added; the id has to advance
+  because a source reads a repeat of the id it just answered as a retransmission.
+- The window closes with one summary row, `pd tail done frames=%u polls=%u late-ack=0x%02x`, or the same row
+  with `late-ack=0xff why=%d` when the last `0x4B` read failed, so "the window ended at zero" and "the window
+  could not be read" never look alike. A take that fails prints `pd tail take failed at=%us rc=%d` on its own
+  row and does not close the window.
+- `0x4A` is still read once, after every window, on the silent-transmit path only. Polling it 600 times would
+  multiply an observation whose side effects have never been measured.
+
+The old `rx-late` row and the four locals that carried it are gone: there is no longer a single late frame
+whose semantics a reader has to reconstruct, because every frame now has its own row.
+
+### H2. The interrupt page: `0x10` is read, `0x18` is the latch, and this version reads `0x11`
+
+The round's design intent is one sentence: the block's latched interrupt status is a statement about the PHY's
+analog front end that no frame row can make, because a PHY cannot latch an edge it never received. A bit set
+there after a hot plug would say the front end was powered and listening at some point; a page that reads zero
+after a hot plug would most likely describe a block with no power or no receiver. That is worth a read even
+when no frame ever arrives.
+
+The offsets are not interchangeable, and the first draft of this section had them wrong:
+
+| offset | register |
+| --- | --- |
+| `0x10` | `INT_RT_STS`, the real-time status byte |
+| `0x11` | `INT_SET_TYPE`, the edge/level configuration byte |
+| `0x14` | `INT_LATCHED_CLR`, write one to clear |
+| `0x18` | `INT_LATCHED_STS`, the latched status |
+
+(`drivers/spmi/spmi-pmic-arb.c:655-664`; `0x10` is the same byte the pinctrl block spells `PMIC_MPP_REG_RT_STS`
+at `drivers/pinctrl/qcom/pinctrl-spmi-gpio.c:48`.)
+
+**This version's code reads `0x10` and `0x11`** (`kAdPdIntRtSts` and `kAdPdIntLatchedSts`, the second printed as
+`lat=`), so the second byte is the interrupt's edge/level configuration and not a latch: it cannot prove or
+disprove anything about the front end, and the `lat=` values from this commit are to be read as unknown-address
+readings. That is an implementation error, stated plainly rather than left to be inferred: this version reads
+`0x11` (INT_SET_TYPE), the correct offset is `0x18` (INT_LATCHED_STS), and the code fix is its own commit. The
+record keeps the sentence in the language the correction was raised in: 「本版代码读 0x11（INT_SET_TYPE），属实现错误；
+正确地址为 0x18（INT_LATCHED_STS），修正见后续提交」.
+
+What does stand from this round is the discipline around the read, and it survives the address correction
+unchanged. The pair is read once at the very start of `pdphyListen()` before that function's first store
+(`pdIntRow("pre")`, `package/DbyBattery.cpp:1380`) and once when the tail closes (`pdIntRow("post")`, `:1694`);
+each byte prints as `0x%02x` when it answered and as `-1(why=%d)` when it did not, so an answered zero and an
+unreadable byte never look alike; and when the second byte is non-zero a second row decodes it bit by bit
+(`pdphyrq latched`, `b%u=%s`) against eight names taken from the DT node's own IRQ order (`sig-tx`, `sig-rx`,
+`msg-tx`, `msg-rx`, `msg-tx-failed`, `msg-tx-discarded`, `msg-rx-discarded`, `fr-swap`), a mapping inferred
+from that order and never measured one name at a time. Until the address moves to `0x18` that decode runs on a
+configuration byte and is meaningless as an edge history.
+
+Nothing in the page is ever written, and that is a design constraint rather than an omission: `0x14`
+`INT_LATCHED_CLR` is a write-one-to-clear byte, a clear would erase exactly the history the read exists to
+recover, and `0x14` - like the rest of the page - is outside this file's write list. The count is the proof:
+`writeByte`/`maskedWrite` call sites are 19 + 15 = 34 in `HEAD` and 34 in the working tree item for item, the ten
+calls that address the PD PHY are the same ten, their address set is still
+`{0x42, 0x44, 0x46, 0x4B, 0x4C, 0x60, 0x61}`, and the two new constants appear in two `readByte()` calls and
+nowhere else (`:1857-1858`).
+
+### H3. The price moved from ~15 s to ~65 s, and the boot path did not
+
+`pdphyListen()` still sleeps up to `32 * 100 ms = 3.2 s`, stage B still costs up to
+`3 * (500 ms + 20 ms) ~= 1.5 s`, and the tail is now `600 * 100 ms = 60 s`. A boot that passes
+`dby-battery=2` and `dby-pd=1` therefore reaches userland roughly **65 s** later than one without the gate -
+G5's 15 s replaced by 65 s. The chain is unchanged and still synchronous: `sheng_battery_probe()`
+(`package/BatteryProbe.cpp:40`) <- `native_legacy_display_late_probe()` (`package/LegacyDisplayProbe.cpp:940`)
+<- `bsd_init.c:1314-1315` inside `bsd_autoconf()`. Moving the tail onto a timer was considered and refused
+for the reason this file has already been fixed once: sixty seconds of polls on the default IOKit work loop
+is a hold every other driver shares, and the one-shot on the boot thread costs boot time instead of runtime.
+
+### H4. The write set did not grow, and the check is a count
+
+`writeByte`/`maskedWrite` call sites are 19 + 15 = 34 in `HEAD` and 34 in the working tree, item for item.
+The ten calls that address the PD PHY are the same ten, covering `{0x42, 0x44, 0x46, 0x4B, 0x4C, 0x60, 0x61}`
+exactly as G1's table lists them (`0x40` is still reached only through `pdShape()`, on both sides), and the
+two new constants appear in two `readByte()` calls and nowhere else (`:1857-1858`). G1's boundary table
+therefore stands as current behaviour rather than as a historical statement: `dby-pd=1` writes the same bytes
+it wrote before, and the sixty-second window reads more than it used to without writing anything new.
+
+### H5. What the device tree says about the PHY's own supply
+
+The PHY's own supply is not this driver's to switch, and the tablet's own device tree says so. Parsed offline
+from the stock firmware package this area already used (the `dbyw09_harmonyos2` images tree: the `dtbo.img`
+whose sha256 `ca515681ea8ecfc1d3ea48dfad8980b21afa351b7c9ec8e2939b28b363a185f0` this record cites, and its
+`boot.img`): `qcom,usb-pdphy@1700`'s `vdd-pdphy-supply` is a phandle that resolves through the overlay's
+`__fixups__` entry `pm8150_l2` to the base DTB's `/soc/rsc@18200000/rpmh-regulator-ldoa2/regulator-pm8150-l2` -
+`regulator-name = "pm8150_l2"`, `qcom,resource-name = "ldoa2"`, and `regulator-min-microvolt` /
+`regulator-max-microvolt` both `0x2ee000` = 3.072 V, a fixed rail. That node declares no
+`regulator-always-on` and no `regulator-boot-on`, and the absence is tree-wide rather than local: the string
+`regulator-always-on` occurs **zero** times in the whole base DTB.
+
+| consumer | node |
+| --- | --- |
+| `vdda33-supply` | `hsphy@88e3000` |
+| `vdda33-supply` | `hsphy@88e4000` |
+| `vdd-pdphy-supply` | `usb-pdphy@1700` |
+
+So the PD PHY has no independent supply switch: its analog front end is powered exactly when another
+consumer - above all a USB2 HS PHY - has this rail open. That makes one readable prediction: this board's USB
+console runs on `hsphy@88e3000`, so a boot whose console enumerates is a boot in which that rail was powered,
+and a latched byte that stays zero is not automatically a dead front end. If the rail is off, the probe cannot
+rescue itself either: it is an RPMh regulator under the applications processor's RSC (USID 0), while the window
+`DbyBattery` writes is SPMI USID 2, and the file has no legal path from its SPMI arbiter to that regulator.
+
+One correction of this repository's own earlier prose belongs here, because a wrong resource name fails
+silently. The nine-property table above called `pm8150_l2` a "PM8150L LDO2"; it is not. The letter after `ldo`
+names the PMIC implementation - this repository's codec rail is `ldob15`, i.e. `vreg_l15b_1p8` on PM8150B
+(`package/AudioProbe.cpp:773-784`) - so `ldoa2` is the **PM8150's own LDOA2**, and a PM8150L rail would be a
+`ldoc*` resource. A future round that votes this rail through the RSC has to look up `ldoa2`; a similar-looking
+name would return no resource and fail without an error.
+
+### H6. What carries it, and what is still unmeasured
+
+The build compiled exactly these bytes: the assembled `kits/dby_w09/DbyBattery.cpp` is byte-identical to this
+commit's `package/DbyBattery.cpp` (md5 `123bd83afbd1f65655a8ad4c99e89d87`), under the recorded
+`IOPlatformExpert.cpo.json` command plus the board warning set (`-Wall -Wextra -Werror`,
+`scripts/build-gop-legacy-display.py:306`, replayed for this file at `:493-496`), and the object is a
+389,776-byte Mach-O 64-bit arm64 object. A standalone replay of the same command with clang-24 and the real
+XNU and IOKit headers answers `-fsyntax-only` and a real `-c` with exit 0 and no diagnostics. The
+kernel-then-payload entry published `kernel_sha256`
+`27ad27fc406483144b1f07c9922326236cf664ffd7dcc791801777648528c636` and `payload_sha256`
+`74bd1963620162e84f2224adb5f87254729197a55245007828833f6056bd28cc` for a 218,103,808-byte image, and the
+new format strings (`pd tail frame#`, `pdphyrq at=`, `pdphyrq latched at=`, `pd tail poke#`,
+`pd tail done frames=`, `pd tail take failed`) are in both the object and that image.
+
+None of it is a device result. The payload report still says `hardware_tested: false`; no boot has printed a
+`pd tail` or `pdphyrq` row; whether a hot-plug lands inside sixty seconds, whether the latched status at `0x18`
+reads non-zero (once the address is corrected) on this unit, whether the poke's rotating id is answered, and
+whether the `lat` names match the bits (H2) are all open. The instrument exists; the rows do not.
