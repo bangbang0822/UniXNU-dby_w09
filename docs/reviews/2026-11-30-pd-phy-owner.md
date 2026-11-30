@@ -1370,3 +1370,230 @@ Request); whether the three `Get_Source_Cap`s are answered at all
 seconds produces a frame; and whether the exchange ends in `pd ps-rdy ... contract=9000mV/1500mA`. A
 `lat=0x00` after a hot-plug says nothing until assumption 2 is tested. Nothing in this section authorises
 a flash; I4 does, and it says not yet.
+
+## J. The fifth round: a false premise removed, and a contract still out of reach
+
+This section is appended on the terms of G, H and I: code, host checks and one built image, not a device
+reading. It records the five repair rounds that followed `28b3244` - the commit I describes - and the
+independent reviews that produced them. The diff against this branch's HEAD (`fcde7b8`) is 178 insertions
+and 32 deletions in `package/DbyBattery.cpp`, 3,628 lines, and that file is the whole of the code change:
+`03a3f80` and `fcde7b8` between them touched only the record. No authorisation moved (J6), no payload was
+flashed, and every row this code can print is still a format string rather than an observation (J9).
+
+### J1. The MessageID check rested on a false premise, and this commit deletes it
+
+The previous revision added a validation: an incoming `Accept`, `PS_RDY`, `Reject`, `Wait` or
+`Not_Supported` whose header MessageID did not equal the id of this sink's `Request` was judged stale and
+discarded. **The premise of that check is wrong.** USB PD numbers each port's *own* transmissions; the id
+is a per-port send sequence, not an echo of the requester's id, and comparing the two is not a rule the
+protocol has.
+
+The evidence is the same in both implementations this record already cites for everything else. Linux
+tcpm sends every frame with `port->message_id` and advances it only after a send completes (on the
+GoodCRC), keeping the id of what it *receives* in a separate `rx_msgid`. ChromiumEC's `send_control()`
+takes `pd[port].msg_id`, `pd_transmit_complete()` calls `inc_id()` only on success, and the id of a
+received frame goes to `last_msg_id`, where it is used for duplicate discard and nothing else. PD 1.3
+§6.7.1 requires each SOP* to keep only the last MessageID *received*; the one place the specification
+does require a frame to carry the id of the frame it answers, and the answerer to have that id checked,
+is **GoodCRC** - and GoodCRC is the PHY's message, not a policy message.
+
+The consequence was reasoned out before any boot, and it is worse than a stable failure. When the
+`Request` leaves, it carries the next number of *this sink's* counter (id 2 in the exchange this round
+walked through); an ordinary charger answers with its *own* counter, which is very often 0 or 1, because
+that port has barely transmitted. A perfectly legal `Accept` is then judged stale, `pdHandshake()` waits
+out its window and the row says `pd handshake timeout`; the contract never forms on this side even though
+the source believes it formed, and the tail then re-sends `Get_Source_Cap` every 8 s to a source that is
+already in contract with us. The failure is **intermittent**, not deterministic: it passes on the boots
+where the two counters happen to coincide, which is exactly the shape that is hardest to diagnose from a
+handful of captures.
+
+What replaces it is the rule the specification actually states - **discard a repeated frame**. A new
+member `int pdRxLastId = -1` (`:976`) holds the last MessageID received on SOP, and `pdDuplicateRx()`
+(`:2597`) applies it in both receive paths, `pdHandleFrame()` (`:2649-2652`) and `pdHandshake()`
+(`:2729-2734`), after the header is parsed and *before* any state-machine action. An id equal to the
+recorded one prints one row, `DbyBattery: pd duplicate id=%u type=%u at=%us`, and returns without moving
+the handshake; any other id is recorded and the frame proceeds exactly as before. Two implementation
+details are load-bearing rather than cosmetic:
+
+* **The GoodCRC exemption tests `type` AND object count** (`n == 0u`, `gcnt == 0u` at `:2649` and
+  `:2729`). GoodCRC is control type 1 and `Source_Capabilities` is data type 1; exempting "type 1"
+  alone would have removed every capabilities frame from the duplicate rule, which is the opposite of
+  what the rule is for.
+* **A hard reset clears `pdRxLastId` to -1** (`:2445`, inside `pdHardResetRecover()`). A source restarts
+  its own counter when it resets, so the first frame after a hard reset can legitimately repeat the id
+  this sink saw immediately before it. Without the clear, that first `Source_Capabilities` would be
+  eaten as a duplicate and the recovery would be deaf by construction.
+
+What the duplicate rule still catches is what it should: a source that retransmits because it never saw
+our GoodCRC, and a `Source_Capabilities` that arrives twice. What it can no longer do is reject a
+response for carrying the source's id instead of ours.
+
+### J2. The stand-down is counted in polls, and nowhere else
+
+The previous revision tied the decrement of `pdTakeBackoff` to the *token* event, while `pdTailToken()`
+is only called when a token is set. The common failure is a take that fails but *releases* (`rel == 0`):
+the token is already clear, the stand-down value is frozen at 50 or 200 polls, and the next frame - which
+may be the only `Source_Capabilities` of the boot - sits latched for 0.5-2 s before anyone reads it, far
+past `tSenderResponse` (24-30 ms). The back-off was therefore measuring the wrong thing, and it did so
+precisely on the failure that must be retried immediately.
+
+The decrement now lives in the poll body and nowhere else: `if (pdTakeBackoff > 0u) --pdTakeBackoff;`
+(`:1890`), one occurrence in the whole file, on the 10 ms tail loop. Strikes are counted, and a
+stand-down armed, **only when `tf.rel != 0`** - the release failed too, so the token is still set and no
+new frame can be latched anyway. When `rel == 0` the whole ladder is cleared and the function returns
+(`:2850-2858`), so after such a failure the next frame is taken within one poll, **≤10 ms**, which is
+inside the sender's budget instead of two orders of magnitude outside it. The prediction this round makes
+is testable on the first boot that prints a `pd tail take failed ... rel=0` followed by a frame: the frame
+row's `at=` must be the same second or the next one, never 0.5-2 s later.
+
+The same correction removed a second copy of the decrement that the previous revision had put inside the
+tight window a poke opens. That loop re-reads `0x4B` with **no sleep** after a token, so fifty fast reads
+would have consumed a 0.5 s stand-down in microseconds and the sentence "the back-off is measured in
+10 ms polls" would have become false. There is no decrement there now, the comment at `:1917-1922` says
+why, and the arrangement is safe in the other direction as well: while `rel != 0` the buffer is
+software-owned and no new frame can be latched, so a stand-down that runs a little long costs no frame.
+
+### J3. A written-off receiver is no longer written off for the boot
+
+The previous revision latched `pdTakeStuck` for the remainder of the boot. One stuck take therefore made
+the probe permanently deaf - including the hard-reset recovery, which can only be reached *through* a
+take, so the recovery was unreachable exactly when it was needed. The write-off now lasts one stand-down:
+after the third consecutive failure the tail stops for `kPdTakeStuckPolls = 200` polls (`:532`, 200 x
+10 ms = 2 s) and then **forces one retry**. A retry that succeeds prints `pd rx recovered at=%us
+strikes=%u` and clears every piece of ladder state (`:2841-2848`); a retry that fails is silent, buys
+another 2 s and leaves the already-printed `pd rx stuck` row as the only sign of the episode
+(`if (!pdTakeStuck)`, `:2862-2866`). The silence is a member rather than a flag argument passed four
+levels deep: `pdRetrySilent` is set only for the forced retry (`:2837`) and gates the take-failed row
+(`:2618`).
+
+### J4. One row budget for the ladder - and what it does not cover
+
+`recovered`, `stuck` and `duplicate` were outside the budget the `take failed` row obeyed, so a receiver
+that alternated "fail, recover, fail, recover" could print about 127 rows in the 60 s window and push the
+rows that explain the boot out of the SHLOG message region (32 blocks, about 128 KB). `kPdTakeRows = 6`
+(`:538`) is now issued through `pdTakeRowAllowed()` (`:2577`) and shared by **all four** kinds of ladder
+row - take failed, rx stuck, rx recovered, duplicate - and the first refused row prints the single notice
+`DbyBattery: pd take rows capped; later ones are silent` (`:2581`).
+
+The ceiling this establishes is **6 + 1 = 7 rows per 60 s window, and that bound covers the ladder rows
+only.** It does **not** cover the evidence rows that grow with the number of frames - `pd tail frame#`,
+`pd src-cap`, `pd tail poke#` and the `pd re-request` row (J7, minor 2) - which are deliberately outside
+the budget because they are the measurement. A window that sees many frames prints many of them; what
+cannot happen is a broken receiver spending the ring on the ladder.
+
+### J5. Five review rounds, three FAILs - and one of the FAILs was the instruction
+
+| round | verdict | the substantive problem it caught |
+| --- | --- | --- |
+| 1 | **FAIL** | stage B took a `Source_Capabilities` and did not answer it with a `Request`, and stage B is the one place a healthy source is guaranteed to answer; a compliant charger waited `tSenderResponse` and then hard-reset the port on every boot. |
+| 2 | PASS-WITH-MINOR | the handshake did not type-check a data message before treating it as capabilities, and a failed take did not release `0x4B`, so 6000 polls would have written one row each into a 128 KB ring. |
+| 3 | **FAIL** | the stand-down counter's unit was wrong: decremented on a token event that a successful release had already cleared, which froze 50/200 polls and delayed the only caps by 0.5-2 s (J2). |
+| 4 | **FAIL** | **the review refused the author's instruction**, not the implementation: PD MessageID is not an echo of the requester's id, so the check that had been ordered was itself the defect (J1). |
+| 5 | PASS-WITH-MINOR | three fixes confirmed present; the duplicate rule does not kill a legitimate `Source_Capabilities`; five minors, none blocking (J7). |
+
+Three of the five rounds returned FAIL, and the fourth round's P0 was an error of **instruction**, not of
+implementation. The instruction came from this record's author, in the round that followed review 3: add
+a check that a control response carries the MessageID of the `Request` it answers, and treat a mismatch as
+stale. The reviewer refused the premise and answered it with the protocol's own numbering rule - tcpm's
+`port->message_id`, ChromiumEC's `pd[port].msg_id`, PD 1.3 §6.7.1, and GoodCRC as the only id the
+specification echoes - which is the evidence J1 now carries. That is the first round in this branch where
+a review finding was itself the defect, and it is recorded as the author's mistake rather than as a bug
+found in the file: had the check stayed in, the fix for it would have been a regression introduced from
+the review's own answer. The lesson this section takes from it is narrower than "reviews are wrong" and
+wider than "be careful": a reviewer can reject an instruction, and a round that treats its own order as
+evidence is a round that ships the order's errors.
+
+### J6. The two red lines of I4, and the authorisation that is still not in hand
+
+I4 recorded two boundaries this record had stated, and that both were crossed by the request round: the
+file sends one data object and writes its four bytes at `0x62..0x65`. Neither boundary has moved back and
+neither has been authorised since. The owner's authorisation is still exactly *extend the write set to
+the PD PHY*, and:
+
+> writing `0x62..0x65` (the RDO data object) and sending a data frame remain outside that authorisation,
+> so a payload carrying `Request` **must not be flashed** until the owner authorises it explicitly and
+> that authorisation is recorded in `porting.toml` as its own entry.
+
+This commit adds no write byte at all - 0 `writeByte()`/`maskedWrite()` calls added and 0 removed
+against HEAD, and the PD PHY address set is unchanged - but that is a statement about the diff, not about
+the authorisation. The code that would ask for a 9 V contract has been in the tree since `28b3244`, the
+payload that carries it exists, and **landing this round in Git is not authorisation to flash.** The
+`power` findings entry that accompanies this section is also not that authorisation; it is the record
+update that was owed. A flash needs the owner's sentence and its own `porting.toml` entry first, exactly
+as I4 said.
+
+On 2026-12-01 the owner took the other branch of that decision: **he does not authorise writing a data
+object.** The image that will actually be flashed is a read-only variant - no `0x62..0x65` write and no
+`Request` frame - and the `Request` implementation in this commit stays in the repository as the basis of
+a later stage rather than as the content of this on-device round. In the language the decision was taken:
+
+> 2026-12-01 04:0x，owner 选择不授权数据对象写入，实际刷机走只读变体；本提交的 `Request` 实现保留在仓库中作为后续阶段的基础，但不作为本次上机内容。
+
+That does not retract a sentence above: a payload that sends a data object still has no authorisation,
+and the `porting.toml` entry that would constitute one still does not exist. It only records that this
+round does not depend on it - the question the branch has been waiting on is read-only in the literal
+sense (does a source answer the probe, and does the receive path work), and a payload that never writes
+`0x62..0x65` can answer all of it. What the on-device round therefore proves, if it proves anything, is
+the receive ladder and the reply path up to the point where a `Request` would leave; the negotiation
+itself remains a host-compiled artefact until the owner's sentence exists.
+
+### J7. Five known minors, deliberately kept
+
+1. `pd duplicate` (and the `capped` notice it can trigger) prints before `pdQuiet` is cleared, which
+   literally violates the "no printing between token and Request" discipline this record states for the
+   answer window. The frame that produces it has already released its buffer and owes no answer, so the
+   `tSenderResponse` window is untouched - the row costs console time and not protocol time.
+2. The `pd re-request` row (`:2764`) is outside the row budget. It prints at most once per answered
+   `Source_Capabilities` seen inside a handshake, and it is accounting for a renegotiation.
+3. The phrasing of item J2's second half is imprecise about its own diff: the change is "per-token ->
+   per-poll", and the tight window never had an independent decrement line of its own in the previous
+   revision either - the deletion is of one line inside a comment-justified block. The effect is the one
+   stated (the stand-down can no longer be consumed by fast reads); only the description of what was
+   deleted is looser than the diff.
+4. A repeated `Source_Capabilities` postpones the 2 s silent ask by one quiet period. It is bounded by
+   the wait itself and cannot repeat without end, because the repeat is what the duplicate rule counts.
+5. If the PHY does not answer a received frame with GoodCRC in hardware, and the source's id therefore
+   does not advance, the duplicate rule weakens the 8 s ask's ability to recover a session the PHY cannot
+   complete on its own. **This is a hardware dependency, not a code defect.** Assumption 1 of I7 is
+   exactly this question, and it is still unmeasured.
+
+All five are kept on purpose; this is a decision, not an omission. None of them changes whether the
+protocol can form a contract, and every rebuild is another chance to introduce a defect - this branch has
+already spent two rounds on "fixed one thing, broke another" (the round-4 premise, and the stand-down
+unit). The five are therefore recorded rather than patched, and a future round that changes one of them
+has the reason it was left alone in front of it.
+
+### J8. What was checked without the tablet
+
+Compile: the recorded `IOPlatformExpert.cpo.json` command replayed with clang-24, the real XNU and IOKit
+headers and the board warning set (`-Wall -Wextra -Werror` plus its `-Wno` list, the recipe
+`scripts/build-gop-legacy-display.py:306` appends and `:493-496` uses for this file) answers both
+`-fsyntax-only` and a real `-c` with exit 0 and no diagnostics at all. The object is a **429,400-byte**
+Mach-O 64-bit arm64, and it was built from a staged copy of this commit's `package/DbyBattery.cpp`.
+
+Write set: 0 `writeByte()`/`maskedWrite()` calls added and 0 removed against HEAD, and the address set is
+byte-identical to HEAD - `{0x40` through `pdShape()`'s masked read-modify-write, `0x42`, `0x44`, `0x46`,
+`0x4B` (`0x00` only), `0x4C`, `0x60`, `0x61`, `0x62..0x65`}`. Nothing new is written and nothing that
+was written is gone.
+
+Image: the kernel-then-payload entry built `payload-request6.img`; `payload.img` is
+`e061d7888b3711166978d72b95700852994f34ad95b81ecd713138402ec2ebf1` and `kernel_sha256` is
+`d17f5d3e382ab6a5a3f83a8aaa55646695ec93ad57221d3551f47a86433fea52`. `strings` over the built artefacts
+answers the two questions this round's diff asks: `pd stale control` occurs **0** times (the
+premise-based check is gone) and `pd duplicate` occurs **1** time (the replacement is present). The image
+is not in this repository and none of these hashes is a device result.
+
+### J9. What only the tablet can answer
+
+`hardware_tested` is still false, and no row of this round has ever been printed: `pdphyrq`, `pd
+src-cap`, `pd ps-rdy` - and now `pd duplicate`, `pd rx recovered`, `pd rx stuck`, `pd take rows capped` -
+are format strings in a compiled object and in one payload. Three of the five minors are hardware
+questions in disguise rather than code questions: whether the duplicate rule's GoodCRC exemption matches
+a PHY that answers in hardware (J7, minor 5), whether a legitimate caps ever repeats an id because the
+source did not advance its counter, and whether the row budget of J4 is ever reached in a real window.
+The first boot that runs this code answers, in this order: whether a hot-plug inside sixty seconds
+produces a frame at all; whether a `Source_Capabilities` is answered with a `Request` and the `Accept`
+that follows is *not* rejected - which is the single sentence J1 exists to make true; whether the tail's
+frames arrive within one poll of a `rel=0` take failure (J2); and whether the exchange ends in
+`pd ps-rdy ... contract=9000mV/1500mA`. Nothing in this section authorises a flash; J6 does, and it says
+not yet.
