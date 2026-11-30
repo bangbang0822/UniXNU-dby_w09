@@ -242,8 +242,8 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 // message interrupts, and 0x60/0x62/0x80 are the FIFO window whose reads can move a pointer. None of
 // those are touched by the probe.
 //
-// `dby-pd=1` (owner authorisation 2026-11-30) widens that list by exactly one write and one read, and
-// the list below is the complete set of bytes this file may ever touch in this window:
+// `dby-pd=1` (owner authorisation 2026-11-30) widens that list to the vendor open sequence, and the
+// list below is the complete set of bytes this file may ever touch in this window:
 //   read  0x40 MSG_CONFIG       the census only; never written, so the role bits stay the firmware's.
 //   read  0x44 TX_CONTROL       the census only; never written.
 //   read  0x46 EN_CONTROL       before the enable, and after each of the two stores.
@@ -253,17 +253,29 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 //                               then the same byte with bit 0 set (CONTROL_ENABLE).
 //   read  0x4B RX_ACKNOWLEDGE   dby-pd=1 only, bit 0 = RX_BUFFER_TOKEN, "a message is waiting". The
 //                               driver CONSUMES the token by writing 0 after it has taken the message;
-//                               this file reads it and never writes it, which is why it can be polled.
+//                               this file polls it, and writes it exactly once, with 0, before the poll
+//                               so the buffer starts out owned by the block rather than by software.
+//   read  0x4C FRAME_FILTER     dby-pd=1 only, before the write, so the original receiver policy is on
+//                               the summary row.
+//   write 0x4C FRAME_FILTER     dby-pd=1 only, one value: 0x21 = EN_SOP | EN_HARD_RESET, the vendor
+//                               sink open's own filter. The bits are enables, so a clear one DROPS that
+//                               frame type - and every Source_Capabilities a sink is sent is SOP.
 // Everything else is out of bounds by construction. 0x42 TX_SIZE, 0x44 TX_CONTROL and 0x60/0x62
 // TX_BUFFER_HDR are the transmit side: a byte written there is a PD message on CC, and this file has no
 // negotiation to send. 0x48 RX_SIZE and 0x4A RX_STATUS only mean something inside the message
-// interrupts, which this service does not own. 0x4C FRAME_FILTER and 0x4E BIST configure a receiver
-// policy that does not exist here. 0x80 RX_BUFFER is the FIFO body and reading it moves the read
-// pointer, i.e. it would destroy the very message the token poll is waiting for.
+// interrupts, which this service does not own. 0x4E BIST stays untouched. 0x80 RX_BUFFER is the FIFO
+// body and reading it moves the read pointer, i.e. it would destroy the very message the token poll is
+// waiting for.
 constexpr uint32_t kPpidPdphy = (kPmicUsid << 8) | 0x17u;    // 0x217 PD PHY
 constexpr uint8_t kAdPdMsgConfig = 0x40u, kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
-constexpr uint8_t kAdPdRxAcknowledge = 0x4Bu;
+constexpr uint8_t kAdPdRxAcknowledge = 0x4Bu, kAdPdFrameFilter = 0x4Cu;
 constexpr uint8_t kPdEnControlEnableBit = 0u, kPdRxBufferTokenBit = 0u;
+// FRAME_FILTER bit0 EN_SOP, bit5 EN_HARD_RESET (usbpd.h:52-55, the same two bits in the downstream and
+// the upstream driver): set means "receive this frame type", clear means "filter it out". 0x21 is what
+// the vendor sink open writes (policy_engine.c:2617-2618, qcom_pmic_typec_pdphy.c:453-476).
+constexpr uint8_t kPdFrameFilterSopBit = 0u, kPdFrameFilterHardResetBit = 5u;
+constexpr uint8_t kPdFrameFilterSinkValue =
+    static_cast<uint8_t>((1u << kPdFrameFilterSopBit) | (1u << kPdFrameFilterHardResetBit));
 // What dby-pd=1 buys: 32 polls of the token at 100 ms apart, so 3.2 s at most, once per boot.
 constexpr unsigned kPdWatchPolls = 32u, kPdWatchMs = 100u;
 
@@ -1137,15 +1149,28 @@ class DbyBattery : public IOPMPowerSource {
     // with a Request, which the source confirms with Accept and then PS_RDY. A sink that never sends a
     // Request leaves the source at its default 5 V contract, so a firmware-set VBUS is untouched by
     // this function: no transmit register is written here (TX_SIZE 0x42, TX_CONTROL 0x44,
-    // TX_BUFFER_HDR 0x60/0x62), and RX_ACKNOWLEDGE 0x4B is read and never written, so not even the
-    // token that would free the receive buffer is consumed.
+    // TX_BUFFER_HDR 0x60/0x62), and RX_ACKNOWLEDGE 0x4B is written once, with 0.
     //
-    // The two 0x46 stores are pd_phy_open()'s own values, in its order: the driver clears the byte and
-    // then sets CONTROL_ENABLE (drivers/usb/pd/qpnp-pdphy.c). The three other steps of that open
-    // sequence are deliberately not reproduced, and each for its own reason: 0x40 MSG_CONFIG already
-    // holds this unit's PD 2.0 sink role and rewriting it would be a configuration change nobody asked
-    // for, 0x4C FRAME_FILTER is receiver policy for a TCPM this image does not have, and 0x4B = 0 is
-    // the acknowledgement of a message this file has not taken.
+    // The open sequence is now the vendor's own, in its order (qpnp-pdphy.c:391-406): 0x46 cleared,
+    // 0x46 CONTROL_ENABLE set, 0x4C = 0x21, 0x4B = 0. The two 0x46 stores are the enable. 0x4C
+    // FRAME_FILTER is not optional, and leaving it out was this round's defect: its bit0 is EN_SOP and
+    // its bit5 is EN_HARD_RESET (usbpd.h:52-55), and each bit ENABLES a frame type, so a clear bit
+    // FILTERS that type out. Every frame a sink is ever sent - Source_Capabilities above all - is an
+    // SOP frame, so a block whose filter is clear receives nothing however well its enable reads back.
+    // That makes "enctl=0x01, token=0 for 3.2 s" consistent with a receiver that was never allowed to
+    // accept a frame, which is the hypothesis this write tests. The original filter value is read
+    // first and printed, so the row can tell the two histories apart: filter=0x00 means the filter was
+    // closed and this write is the fix; filter=0x21 means it was already open and the silence belongs
+    // to the source or to the CC path instead. 0x40 MSG_CONFIG is still not rewritten (it already
+    // holds this unit's PD 2.0 sink role), and 0x4E BIST, 0x48 RX_SIZE, 0x4A RX_STATUS and 0x80
+    // RX_BUFFER stay untouched.
+    //
+    // 0x4B = 0 is the only acknowledge this file writes, and it writes only 0. The byte says who owns
+    // the receive buffer: 0 hands it back to the hardware, so the next frame can be latched, while a
+    // non-zero value marks it as software-owned and the vendor path then answers -EBUSY until it is
+    // cleared. Writing 0 is safe here and only here, because nothing has been taken: there is no
+    // message to release, and the file is not claiming to hold one it never read. The token poll still
+    // runs afterwards, so a frame that arrives from now on has somewhere to land.
     //
     // The enable is NOT restored to 0 at the end, and that is a decision rather than an omission. A
     // boot with this gate off still leaves enctl=0x00 (measured 2026-11-30), so a boot with it on has to
@@ -1214,6 +1239,42 @@ class DbyBattery : public IOPMPowerSource {
                   static_cast<unsigned>(now));
             return;
         }
+        // The vendor open's remaining two steps, preceded by the read that gives them a meaning.
+        // The filter is read BEFORE it is written because its original value is the one fact that
+        // separates "the source never sent anything" from "this block dropped everything it was sent",
+        // and the summary row carries it either way. No write follows a failed read: the point of the
+        // row is the state this boot found, not the state this file would like.
+        uint8_t filter = 0;
+        w = readByte(kPpidPdphy, kAdPdFrameFilter, &filter, s);
+        if (w != kWhyOk) {
+            kprintf("DbyBattery: pdphy filter: read 0x4c why=%d\n", static_cast<int>(w));
+            return;
+        }
+        rc = writeByte(kPpidPdphy, kAdPdFrameFilter, kPdFrameFilterSinkValue, s);
+        if (rc != 0) {
+            kprintf("DbyBattery: pdphy filter stopped: write 0x4c=0x21 rc=%d\n", rc);
+            return;
+        }
+        uint8_t fset = 0;
+        w = readByte(kPpidPdphy, kAdPdFrameFilter, &fset, s);
+        if (w != kWhyOk) {
+            kprintf("DbyBattery: pdphy filter stopped: read-back of 0x4c why=%d\n",
+                  static_cast<int>(w));
+            return;
+        }
+        if (fset != kPdFrameFilterSinkValue) {
+            kprintf("DbyBattery: pdphy filter stopped: 0x4c=0x%02x, expected 0x21\n",
+                  static_cast<unsigned>(fset));
+            return;
+        }
+        // Only 0, and only because nothing has been taken: 0 hands the receive buffer back to the
+        // hardware so the next frame is latched. A non-zero value would claim software ownership of a
+        // message this file never read, and the vendor path answers -EBUSY while that claim stands.
+        rc = writeByte(kPpidPdphy, kAdPdRxAcknowledge, 0x00u, s);
+        if (rc != 0) {
+            kprintf("DbyBattery: pdphy ack stopped: write 0x4b=0 rc=%d\n", rc);
+            return;
+        }
         // Listening, and nothing else. The only byte read in this loop is 0x4B, whose RX_BUFFER_TOKEN
         // bit is set by the block when a message has been received; the vendor driver clears it by
         // writing 0 after take_msg(), so a read leaves the message where it is. 0x48 RX_SIZE, 0x4A
@@ -1234,8 +1295,9 @@ class DbyBattery : public IOPMPowerSource {
             if (ack & (1u << kPdRxBufferTokenBit)) { token = 1; break; }
             if (polls < kPdWatchPolls) IOSleep(kPdWatchMs);
         }
-        kprintf("DbyBattery: pdphy enable cur=0x%02x now=0x%02x token=%d polls=%u\n",
-              static_cast<unsigned>(cur), static_cast<unsigned>(now), token, polls);
+        kprintf("DbyBattery: pdphy enable cur=0x%02x now=0x%02x filter=0x%02x fset=0x%02x token=%d polls=%u\n",
+              static_cast<unsigned>(cur), static_cast<unsigned>(now), static_cast<unsigned>(filter),
+              static_cast<unsigned>(fset), token, polls);
     }
 
     // One byte of one USID-2 peripheral, and the reason it did not come back.
