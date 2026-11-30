@@ -31,8 +31,13 @@
 //   the PD PHY, watches its receiver, and (owner authorisation 2026-11-30) sends one Get_Source_Cap so
 //   this board's source has something to answer - the same control frame at most three times, message
 //   ids 0, 1 and 2, each copy carrying the PHY's own retry-3 and after the third nothing more is sent
-//   for the rest of the boot. That frame is a control message with no data objects and nothing follows
-//   it - no Request, no Soft_Reset, no Hard_Reset - so the port contract cannot move. SMB5's bark/bite
+//   until the tail's own 8 s cadence asks again. That frame is a control message with no data objects
+//   and, on its own, moves nothing. What can move the port contract is the answer to it: a
+//   Source_Capabilities is now parsed on the spot and answered with one Request (fixed supply, one data
+//   object) inside tSenderResponse, and the Accept/PS_RDY pair that follows is waited for and reported.
+//   That is the sink side of the negotiation, and it is the whole of it - no Soft_Reset, no Hard_Reset,
+//   no PR_Swap or DR_Swap is ever sent, and a Hard Reset received from the source is repaired, never
+//   answered. SMB5's bark/bite
 //   watchdog is never touched, and whether the cell is being charged, and how hard, stays the
 //   firmware's decision; nothing here can start, stop or bias it.
 //
@@ -77,11 +82,16 @@
 //   a waiting token, and then sends a Get_Source_Cap (a control frame, no data objects) up to
 //   kPdTxAttempts = 3 times, message id 0, 1 and 2, and takes whatever the source answers during a
 //   sixty-second tail in which the same control frame is re-sent every 8 s, so a charger attached by
-//   hand after the boot has stopped moving can still be asked for its capabilities. Nothing follows the
-//   last copy: no Request, no Soft_Reset, no Hard_Reset, no data object is ever written, and 0x62 (the
-//   first data-object byte) is never touched. The block's interrupt pair 0x10/0x11 is read twice and
-//   never written, so the one history that predates this boot - a latched edge, i.e. proof the PHY's
-//   front end was alive at some point - survives the boot instead of being cleared by it.
+//   hand after the boot has stopped moving can still be asked for its capabilities. A
+//   Source_Capabilities received in that window is parsed and answered once with a Request - one data
+//   object, the four bytes at 0x62..0x65, which are the only write this round adds - and the
+//   Accept/PS_RDY pair that follows is followed to the end; a Reject or a Wait is recorded and the
+//   source is left to send its capabilities again. Soft_Reset and Hard_Reset are never sent, and a Hard
+//   Reset received from the source is repaired rather than answered. The block's interrupt pair
+//   0x10/0x18 is read twice plus once per answered frame - before the open, when the tail closes, and
+//   right after every Request that leaves - and never written, so the one history that predates this
+//   boot - a latched edge, i.e. proof the PHY's front end was alive at some point - survives instead of
+//   being cleared by it.
 //   After that last copy it reads the Type-C port's own state once - VBUS, CC attach, the Rp the source
 //   advertises, the attach state machine and the legacy-cable bits, every one of them a status byte that
 //   driver tree only ever reads - because a port with no PD engine behind it and a PD source that will
@@ -322,12 +332,14 @@ constexpr uint8_t kTypecDam500 = 0x40u, kTypecDam1500 = 0x20u, kTypecDam3000 = 0
 // `dby-pd=1` (owner authorisation 2026-11-30) widens that list in two stages - the vendor open
 // sequence, then the frame - and the list below is the complete set of bytes this file may ever touch
 // in this window:
-//   read  0x10 INT_RT_STS        dby-pd=1 only, twice per boot: at the very start of
-//   read  0x11 INT_LATCHED_STS   pdphyListen(), before that function's first store, and again when
-//                               the tail closes. Nothing in this file writes either byte, and the
-//                               block's INT_CLEAR/INT_SET (0x12/0x13) are outside the span below
-//                               entirely - clearing them would destroy the one piece of history that
-//                               outlives this boot's own listening. See their constants for the read.
+//   read  0x10 INT_RT_STS        dby-pd=1 only: at the very start of pdphyListen(), again when its
+//   read  0x18 INT_LATCHED_STS   tail closes, and a third time right after a Request leaves (see
+//                               pdTxLatchRow()). Nothing in this file writes either byte, and the
+//                               block's INT_SET_TYPE (0x11), INT_LATCHED_CLR (0x14) and the two
+//                               configuration bytes beside them (0x15/0x16) are outside the span below
+//                               entirely - a clear would destroy the one piece of history that outlives
+//                               this boot's own listening. spmi-pmic-arb.c:655-664 is the offset table
+//                               that names all four; see their constants for the read.
 //   read  0x40 MSG_CONFIG       by the census, and again before the transmit stage rewrites it.
 //   write 0x40 MSG_CONFIG       dby-pd=1 only, one value and only when bits 3:0 are not already
 //                               0b0001: the byte with bits 3:0 replaced by 0b0001 (spec revision 1 =
@@ -343,11 +355,20 @@ constexpr uint8_t kTypecDam500 = 0x40u, kTypecDam1500 = 0x20u, kTypecDam3000 = 0
 //                               CONTROL_ENABLE cleared (the driver's `0x46 = 0` step, kept as a
 //                               read-modify-write because the other seven bits are not ours to name),
 //                               then the same byte with bit 0 set (CONTROL_ENABLE).
-//   write 0x42 TX_SIZE          dby-pd=1 only, one value 0x01 = header (2 bytes) + data objects (0) - 1.
-//                               A control message has no payload, so this is its whole size.
-//   write 0x60/0x61 TX_HEADER   dby-pd=1 only, the two header bytes of that frame. 0x62 - the byte
-//                               after them, and the first data-object byte - is never written, which is
-//                               the same statement as "no data object is ever sent".
+//   write 0x42 TX_SIZE          dby-pd=1 only, two values: 0x01 = header (2 bytes) + data objects (0)
+//                               - 1, the size of every control message this file sends, and 0x05 =
+//                               header (2) + one data object (4) - 1, the size of the one Request. The
+//                               ADDRESS is unchanged - 0x42 was written before this round and is still
+//                               the only size register - and the two values are the two frame classes:
+//                               a control frame and a frame with exactly one data object. The second
+//                               value therefore needed a second call site; it did not need a new
+//                               address.
+//   write 0x60/0x61 TX_HEADER   dby-pd=1 only, the two header bytes of the frame.
+//   write 0x62..0x65 TX_DATA    dby-pd=1 only, the four bytes of the one data object this file ever
+//                               sends: the Request's RDO, little endian, low byte first. These four
+//                               addresses are the only write this round adds and they exist for exactly
+//                               one message type; 0x66 and above stay out, because no frame here carries
+//                               a second data object.
 //   read  0x48 RX_SIZE          only after 0x4B says a frame is latched, and only to learn how many
 //   read  0x4A RX_STATUS        FIFO bytes to take and what the block thought of the frame. 0x4A is
 //                               also read exactly once more, after every poll has finished, on the one
@@ -365,9 +386,10 @@ constexpr uint8_t kTypecDam500 = 0x40u, kTypecDam1500 = 0x20u, kTypecDam3000 = 0
 //   read  0x80..0x9d RX_BUFFER  the FIFO body, at most 30 bytes, and only for a frame whose token was
 //                               taken above. Reading it moves the read pointer, so it is read once per
 //                               token, never by the census, and never from a larger size than 30.
-// Everything else is out of bounds by construction. 0x62 is the third header byte and the first data
-// object, which this file never writes. 0x4E BIST stays untouched, and no register outside the
-// 0x40..0x9d span above is read or written by any gate. None of the four transmit bytes is read back
+// Everything else is out of bounds by construction. 0x62..0x65 is the one data object of the one
+// Request and is written only on that path; 0x66 and above stay out because no frame here has a second
+// object. 0x4E BIST stays untouched, and no register outside the
+// 0x40..0x9d span above is read or written by any gate. None of the ten transmit bytes is read back
 // after its store: the vendor driver's send path only writes them, a read of the FIFO header has no
 // documented effect, the store's own verdict is the arbiter's DONE status (which writeByte returns),
 // and the frame's verdict is the answer row. A silent answer has three histories and the row now names
@@ -380,13 +402,24 @@ constexpr uint8_t kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
 constexpr uint8_t kAdPdRxSize = 0x48u, kAdPdRxStatus = 0x4Au;
 constexpr uint8_t kAdPdRxAcknowledge = 0x4Bu, kAdPdFrameFilter = 0x4Cu;
 constexpr uint8_t kAdPdTxBufferHdr = 0x60u, kAdPdTxBufferHdrHi = 0x61u;
+// 0x62..0x65: the four bytes of the ONE data object this file ever sends - the Request's RDO, little
+// endian, low byte first. 0x62 is also the third header byte: the block's transmit FIFO is
+// header-then-object with no padding, which is what makes TX_SIZE 5 = (2 + 4) - 1 for that frame.
+constexpr uint8_t kAdPdTxBufferData = 0x62u;
 constexpr uint8_t kAdPdRxBuffer = 0x80u;
-// The block's interrupt pair, at the two offsets every QPNP sub-block puts them at (0x10 real-time
-// status, 0x11 its latched copy; the pinctrl and GPIO blocks spell 0x10 PMIC_MPP_REG_RT_STS the same
-// way). Both are READ ONLY here, and 0x12/0x13 - the INT_SET/INT_CLEAR bytes of the same block - are
-// never written by any gate: a clear erases precisely the history these two reads exist to recover.
+// The block's interrupt page, at the four offsets every QPNP sub-block lays its interrupts out at,
+// quoted from the arbiter's own decoder (spmi-pmic-arb.c:655-664):
+//   0x10 INT_RT_STS       real-time level: what is pending NOW.
+//   0x11 INT_SET_TYPE     the edge/level CONFIGURATION of each bit. Not a status byte, and the one this
+//                         file used to read here. A bit set in it says how that interrupt is armed, not
+//                         that it ever fired, which is why the row carried no diagnostic value.
+//   0x14 INT_LATCHED_CLR  write-1-to-clear. NEVER written by any gate: one store there erases exactly
+//                         the history the other two reads exist to recover.
+//   0x18 INT_LATCHED_STS  the latched status - the byte this row was always meant to read.
+// The pair this file reads is therefore 0x10 and 0x18. 0x11, 0x14, 0x15 and 0x16 are configuration or
+// clear registers and are written by nothing here, at any gate.
 //
-// What they buy is the one fact no other row can produce. 0x11 is a LATCH: a bit set there says the
+// What they buy is the one fact no other row can produce. 0x18 is a LATCH: a bit set there says the
 // PHY heard that event at some point since the last clear, which is a statement about the analog front
 // end having been powered and working, independent of when this file happens to be listening. So
 //   lat != 0                      -> the PHY has heard something; the "vdd-pdphy was never up"
@@ -398,7 +431,7 @@ constexpr uint8_t kAdPdRxBuffer = 0x80u;
 //   rt  != 0                      -> an event is pending right now, i.e. something just happened.
 // The bit-to-name mapping below comes from the DT node's IRQ order (eight interrupts on <0x2 0x17 n>)
 // and is inferred, not measured one name at a time.
-constexpr uint8_t kAdPdIntRtSts = 0x10u, kAdPdIntLatchedSts = 0x11u;
+constexpr uint8_t kAdPdIntRtSts = 0x10u, kAdPdIntLatchedSts = 0x18u;
 constexpr unsigned kPdIntBits = 8u;
 constexpr uint8_t kPdEnControlEnableBit = 0u, kPdRxBufferTokenBit = 0u;
 // FRAME_FILTER bit0 EN_SOP, bit5 EN_HARD_RESET (usbpd.h:52-55, the same two bits in the downstream and
@@ -419,40 +452,139 @@ constexpr uint8_t kPdMsgConfigSinkValue = 0x01u;
 constexpr uint8_t kPdMsgTypeGetSourceCap = 7u, kPdSpecRev2 = 0x01u;
 constexpr uint8_t kPdTxSizeHeaderOnly = 0x01u;
 constexpr uint8_t kPdTxControlSend = static_cast<uint8_t>((3u << 5) | 0x01u);
+
+// ---- the sink side of the negotiation -----------------------------------------------------------
+//
+// What this file is on the dby-pd=1 path, now: a PD 2.0 sink that answers Source_Capabilities. The
+// message table, the header fields and the two object formats below are pd.h's (the same numbers the
+// downstream policy_engine.c and the upstream tcpm use), and every constant is one field of one of
+// those four structures rather than a number this file made up.
+//
+// Message types in play: control GoodCRC 1, Accept 3, Reject 4, PS_RDY 6, Get_Source_Cap 7, Wait 12,
+// Soft_Reset 13, Not_Supported 16; data Source_Capabilities 1, Request 2.
+constexpr uint8_t kPdMsgTypeSourceCap = 1u, kPdMsgTypeRequest = 2u;
+constexpr uint8_t kPdMsgTypeAccept = 3u, kPdMsgTypeReject = 4u, kPdMsgTypePsRdy = 6u;
+constexpr uint8_t kPdMsgTypeWait = 12u, kPdMsgTypeNotSupported = 16u;
+// The header's own field positions (pd.h's PD_HEADER_*): object count in bits 14:12, message id in
+// 11:9, power role in 8, revision in 7:6, data role in 5, type in 4:0.
+constexpr unsigned kPdHdrCntShift = 12u, kPdHdrIdShift = 9u, kPdHdrTypeMask = 0x1fu;
+constexpr unsigned kPdHdrCntMask = 0x07u, kPdHdrIdMask = 0x07u;
+// A Fixed Supply PDO, source side (pd.h's struct pd_fixed_supply_pdo): the type sits in bits 31:30
+// with 0 = Fixed, the voltage in 19:10 in 50 mV units, and the maximum current in 9:0 in 10 mA units.
+// The peak-current field is bits 21:20 of the same word - NOT 29:28, which are dual-role-power and
+// suspend; decoding those as current is how a source that offers one supply reads as one that offers
+// none, and it is the mistake this comment exists to keep out.
+constexpr uint32_t kPdPdoTypeFixed = 0u;
+constexpr unsigned kPdPdoTypeShift = 30u, kPdPdoTypeMask = 0x03u;
+constexpr unsigned kPdPdoVShift = 10u, kPdPdoVMask = 0x3ffu, kPdPdoIMask = 0x3ffu;
+constexpr unsigned kPdPdoVPerLsb = 50u, kPdPdoIPerLsb = 10u;
+// A Request RDO, fixed-supply flavour (pd.h's struct pd_rdo): the object position is 1-BASED in bits
+// 31:28 (PDO #1 is 1, not 0), and the two flags a sink sets for a fixed contract are USB
+// Communications Capable (bit 25) and No USB Suspend (bit 24). The operating current is bits 19:10 and
+// the maximum current bits 9:0, both in 10 mA units.
+constexpr unsigned kPdRdoObjPosShift = 28u, kPdRdoOpShift = 10u, kPdRdoMaxMask = 0x3ffu;
+constexpr uint32_t kPdRdoUsbComm = 1u << 25, kPdRdoNoSuspend = 1u << 24;
+constexpr unsigned kPdRdoIPerLsb = 10u;
+// The Request's header: one data object (cnt = 1 in bits 14:12), the message id in bits 11:9, power
+// role 0 (sink) in bit 8, REVISION 1 (PD 2.0) in bits 7:6 - 0x1042's low byte is 0x42 = 0100 0010, so
+// bits 7:6 are 0b01 and bits 4:0 are the type - data role 0 (UFP) in bit 5 and type 2 in bits 4:0. With
+// id 0 that is 0x1042, i.e. the two bytes 0x42 0x10 on the wire.
+constexpr uint32_t kPdRequestHeader = 0x1042u;
+static_assert(((kPdRequestHeader >> 6) & 0x03u) == 1u,
+              "the Request header must carry PD revision 2.0 (bits 7:6 = 0b01), as 0x1042 does");
+// The two fields that header is not free to change, checked rather than restated: a Request carries
+// exactly one data object, and its type is 2. An edit that touched either would build a frame the
+// source is entitled to drop, and it would do it silently.
+static_assert((kPdRequestHeader >> kPdHdrCntShift & kPdHdrCntMask) == 1u,
+              "a Request carries exactly one data object");
+static_assert((kPdRequestHeader & kPdHdrTypeMask) == kPdMsgTypeRequest,
+              "the Request header must name control message type 2");
+constexpr uint8_t kPdTxSizeHeaderOneObj = 0x05u;   // header (2 bytes) + one data object (4), minus one
+// The sink's own limits. The DT caps this port at 9 V, and the two tiers carry the currents the
+// porting record names: 1.5 A at 9 V and 2 A at 5 V. They are the SINK's ceilings, not the source's
+// offer - the operating current the RDO asks for is the lower of the two.
+constexpr unsigned kPdSinkCap9vMv = 9000u, kPdSinkCap9vTopMv = 9500u;
+constexpr unsigned kPdSinkCap5vMv = 5000u, kPdSinkCap5vTopMv = 5200u;
+constexpr unsigned kPdSinkOp9vMa = 1500u, kPdSinkOp5vMa = 2000u;
+// The control-message state machine's two deadlines, each 50 polls of 10 ms = 500 ms: one for the
+// Accept that answers the Request and one for the PS_RDY that makes the contract.
+constexpr unsigned kPdHandshakePolls = 50u, kPdHandshakeMs = 10u;
+// A hard reset clears the frame filter in the vendor's handler and takes VBUS away for 650 ms.
+// The recovery therefore does NOT sleep through the source's own recovery: a vendor source
+// re-announces its capabilities 600-1000 ms after the reset and then waits tSenderResponse (24-30 ms)
+// for the Request, so a blind 1700 ms sleep would land exactly past that announcement - the caps would
+// already be latched and unanswered, the source would reset again, and the recovery would be a loop.
+// Instead the stores are followed by kPdHardResetGuardMs of settling and a return, so the tail's polls
+// are listening when the announcement arrives; kPdQuietAskMs is how long the tail waits for it before
+// asking once itself.
+constexpr unsigned kPdHardResetGuardMs = 50u;
+constexpr unsigned kPdQuietAskMs = 2000u;
+// The take-failure ladder, in polls of the tail's 10 ms: after the n-th consecutive failed take the
+// tail stands down for kPdTakeBackoff[n-1], and after kPdTakeStrikes failures it stops taking for the
+// rest of the window. The window is 6000 polls long and the console ring holds 32 blocks, so a stuck
+// receiver must not be able to fill it: three failure rows and one "rx stuck" row is the ceiling.
+constexpr unsigned kPdTakeStrikes = 3u;
+constexpr unsigned kPdTakeBackoff[2] = {50u, 200u};
+// RX_STATUS bits 2:0 carry the received frame's TYPE (qcom_pmic_typec_pdphy.c:30,
+// `#define RX_FRAME_TYPE (BIT(0) | BIT(1) | BIT(2))`): 0 is SOP, i.e. an ordinary PD message with a
+// header to parse, and anything else is a Hard Reset or a cable reset, which has no such header.
+constexpr unsigned kPdRxFrameTypeMask = 0x07u;
+// A Source_Capabilities carries at most seven data objects - the header's count field is three bits,
+// so its largest value is 7 - and the parser's stack arrays are that wide, which makes the count field
+// unable to outrun them.
+constexpr unsigned kPdMaxSourcePdOs = 7u;
+static_assert(kPdMaxSourcePdOs >= kPdHdrCntMask,
+              "the PDO parse arrays must cover every value the count field can hold");
 // The polls. pdphyListen() watches for 32 * 100 ms = 3.2 s; the frame is attempted three times with 50
-// token polls of 10 ms and 20 ms of space between attempts, and the tail then listens for 600 * 100 ms
+// token polls of 10 ms and 20 ms of space between attempts, and the tail then listens for 6000 * 10 ms
 // = 60 s. Every poll is one read of 0x4B, so a silent source costs reads, not transactions elsewhere.
 //
+// THE TAIL'S INTERVAL IS 10 ms, NOT 100 ms, and that is a protocol requirement rather than tuning. A
+// sink has to answer a Source_Capabilities inside tSenderResponse (24-30 ms), and a charger attached by
+// hand after the boot has stopped moving announces itself with nothing but that frame: this file could
+// not have asked for it, and the source waits 24-30 ms for a Request and then gives up (or resets the
+// port). At a 100 ms interval the answer was therefore structurally impossible for exactly the scenario
+// the window exists for - the frame would be taken up to 100 ms after the source started its timer.
+// The cost of the finer cadence is reads, not time: 6000 reads of one byte at a nominal 200 us each is
+// about 1.2 s of bus spread over 60 s, and the window still lasts 60 s because each iteration sleeps a
+// tenth as long. (Two smaller consequences, both harmless: the loop counter is now 6000 so the `at=`
+// columns are still whole seconds, and IOSleep()'s own granularity can stretch the 60 s by a few
+// seconds in the worst case.)
+//
 // The tail was 10 s (kPdLatePolls/kPdLateMs; the same two constants, renamed, with the count raised
-// from 100 to 600) and that window is the one thing this probe could not survive. The question the
+// from 100 to 600 at the old 100 ms interval, and to 6000 when the interval became 10 ms) and that
+// window is the one thing this probe could not survive. The question the
 // 2026-12-01 rows left is whether the far end speaks PD at all, and the cheapest way to answer it is a
 // person attaching a charger AFTER the boot has stopped moving; a 10 s window closes while that hand is
 // still reaching for the cable. 60 s covers an unplug and a replug with room to spare. It is a boot
 // cost and not a per-sample cost - pdphyGetSourceCap()'s doc comment carries the arithmetic - which is
 // why the number is spent here, once per boot, on the dby-pd=1 path only.
 //
-// 0x4A is deliberately NOT read inside the tail loop. Its read may have side effects this file has
-// never measured, and a 600-iteration loop would turn one unmeasured observation into 600 of them; the
-// loop therefore polls exactly one byte, 0x4B, and the one free 0x4A read stays where it was, on the
-// silent-transmit path after every window has closed.
+// 0x4A is deliberately NOT read by the tail's POLL. Its read may have side effects this file has
+// never measured, and a 6000-iteration loop would turn one unmeasured observation into 6000 of them;
+// the loop therefore polls exactly one byte, 0x4B. 0x4A is read once per TOKEN, inside the take that
+// the token pays for (pdTakeFrameFast()), where it is the only way to know whether the frame is an SOP
+// message or a reset signalling - and the one free 0x4A read on the silent-transmit path stays where
+// it was, after every window has closed.
 constexpr unsigned kPdWatchPolls = 32u, kPdWatchMs = 100u;
 constexpr unsigned kPdTxAttempts = 3u, kPdTxPolls = 50u, kPdTxPollMs = 10u;
 constexpr unsigned kPdTxSettleMs = 3u, kPdTxGapMs = 20u;
-constexpr unsigned kPdTailPolls = 600u, kPdTailMs = 100u;
-// The tail re-sends Get_Source_Cap every 80 polls = 8 s, seven times (at 8, 16, ... 56 s), because the
-// hot-plug this window exists for may leave the source idle: its caps arrive on attach, but if this
-// block's transmitter is alive and the far end has gone quiet, a repeat is the only thing that can pull
-// them back. The sender is the same pdSendFrame() stage B uses, so the write set does not grow by a
-// byte - 0x60/0x61/0x42/0x44 are all already on the list above. The message id has to advance per
-// send (a source reads a repeat of the id it just answered as a retransmission), and it lives in
-// header bits 11:9, three bits wide, so the ids wrap 0..6 and never reach 7.
-constexpr unsigned kPdTailPokePolls = 80u, kPdTailMsgIds = 7u;
+constexpr unsigned kPdTailPolls = 6000u, kPdTailMs = 10u;
+// The tail re-sends Get_Source_Cap every 800 polls = 8 s (at 8, 16, ... 56 s) until a contract is up,
+// because the hot-plug this window exists for may leave the source idle: its caps arrive on attach, but
+// if this block's transmitter is alive and the far end has gone quiet, a repeat is the only thing that
+// can pull them back. The sender is the same pdSendFrame() stage B uses, so the write set does not grow
+// by a byte - 0x60/0x61/0x42/0x44 are all already on the list above. The message id is NOT a counter
+// this loop owns any more: pdNextMsgId() owns it (see there), because the Request this file now sends
+// in answer to a Source_Capabilities must carry the id AFTER the Get_Source_Cap that asked for it, and
+// a second counter would sooner or later repeat one - which a source drops as a retransmission.
+constexpr unsigned kPdTailPokePolls = 800u;
 // The FIFO read bound. 30 bytes is 0x80 + 29 = 0x9d, the last address this file may read in the
 // window, and also the longest hex string a 64-byte stack buffer can carry (60 characters + NUL).
 constexpr unsigned kPdMaxRxBytes = 30u;
 // The two halves of that sentence are one constraint, so it is checked rather than restated: the
-// buffers pdHex() fills are char[64] (pdphyGetSourceCap()'s residHex, hex and lateHex), and this makes
-// the "30 bytes fit" claim a compile-time fact instead of a comment a later edit can outgrow.
+// buffers pdBytesToHex() fills are char[64] (the frame row's hex), and this makes the "30 bytes fit"
+// claim a compile-time fact instead of a comment a later edit can outgrow.
 static_assert(kPdMaxRxBytes * 2u + 1u <= 64u, "the rx hex buffer must hold every byte plus its NUL");
 
 // Register addresses inside those blocks, each the vendor macro with its block base folded in.
@@ -776,6 +908,40 @@ class DbyBattery : public IOPMPowerSource {
     // has already run" and "the one frame has already been sent" are different facts to a reader, and
     // the last two keep a retried startService() from toggling 0x46 twice or sending a second frame.
     bool pdListen = false, pdWatched = false, pdTxRan = false;
+    // The message id the NEXT frame out of 0x60 carries, and the only piece of transmit state that
+    // outlives one call. The spec requires every frame's id to differ from the previous frame's (a
+    // receiver drops the repeat as a retransmission), so pdNextMsgId() is the single writer of this
+    // byte: Get_Source_Cap, the tail's repeats and the Request all take their id from it in order.
+    unsigned pdLastMsgId = 0;
+    // True once a PS_RDY has answered this sink's Request. It stops the tail's Get_Source_Cap repeats
+    // - a contract that exists does not need its capabilities asked for again - while every frame the
+    // source sends later is still taken, because the tail keeps listening either way.
+    bool pdContract = false;
+    // The window's own switch: true from the token that announces a frame until the Request answering
+    // it has been stored, during which writeByte()/readByte() print nothing at all. Their two
+    // diagnostics ("opcode N answered_addr") fire when the spelling ladder changes, which is rare but
+    // not impossible inside a boot - and one of them landing between the token and 0x44 = 0x61 would
+    // spend tSenderResponse on the console. This makes "no logging inside the window" a mechanism
+    // rather than a convention: see pdAnswerFrame() and pdHandleFrame().
+    bool pdQuiet = false;
+    // Milliseconds since the last frame this probe took. The tail loop keeps it, and
+    // pdHardResetRecover() resets it: the recovery runs three calls deep and has to restart the clock
+    // the loop owns, because it is exactly that clock the post-reset wait is measured on.
+    unsigned pdQuietMs = 0;
+    // True from a hard reset until the source's own Source_Capabilities has been taken (or the tail
+    // stops waiting and asks once). A vendor source re-announces itself 600-1000 ms after a hard
+    // reset and waits tSenderResponse for the Request; asking first, or sleeping through that
+    // announcement, is how a recovery turns one reset into a loop.
+    bool pdAwaitCaps = false;
+    // The take-failure ladder. A take that fails leaves its token set unless the release lands too, so
+    // a receiver that will not answer would otherwise be re-taken - and re-reported - on every single
+    // poll. `pdTakeStrikes` counts consecutive failures, `pdTakeBackoff` is how many polls the tail
+    // stands down for before trying again, and `pdTakeStuck` writes the receiver off for the rest of
+    // the window. Three "take failed" rows plus one "rx stuck" row are the most one stuck receiver can
+    // produce; see pdTailToken() and kPdTakeBackoff.
+    unsigned pdTakeStrikes = 0;
+    unsigned pdTakeBackoff = 0;
+    bool pdTakeStuck = false;
     // Per-APID write owner, from the ownership table census() already reads: 0xff when the table did
     // not answer. spmi-pmic-arb.c will not issue a write on a channel this EE does not own (:1007-
     // 1011) and neither will this file.
@@ -856,7 +1022,7 @@ class DbyBattery : public IOPMPowerSource {
             if (r == 1) {
                 const bool changed = wForm != static_cast<int>(i);
                 wForm = static_cast<int>(i);
-                if (changed)
+                if (changed && !pdQuiet)
                     kprintf("DbyBattery: write opcode=%u sid=%u answered addr=0x%x\n",
                           kWriteForms[i].opcode, static_cast<unsigned>(kWriteForms[i].withSid),
                           static_cast<unsigned>(address));
@@ -1323,11 +1489,12 @@ class DbyBattery : public IOPMPowerSource {
     // Why this cannot change the charging contract, which is the first question the write deserves.
     // Enabling the sink PHY only lets the block RECEIVE. In USB-PD the source states its capabilities
     // in Source_Capabilities and the port contract becomes the requested PDO only when the sink answers
-    // with a Request, which the source confirms with Accept and then PS_RDY. A sink that never sends a
-    // Request leaves the source at its default 5 V contract, so a firmware-set VBUS is untouched by
-    // this function: no transmit register is written here (TX_SIZE 0x42, TX_CONTROL 0x44,
-    // TX_BUFFER_HDR 0x60/0x62), and RX_ACKNOWLEDGE 0x4B is written once, with 0. The one frame this
-    // file ever sends is pdphyGetSourceCap()'s, and it runs after this function has opened the block.
+    // with a Request, which the source confirms with Accept and then PS_RDY. THIS function writes no
+    // transmit register at all (TX_SIZE 0x42, TX_CONTROL 0x44, TX_BUFFER_HDR 0x60/0x61, TX_DATA
+    // 0x62..0x65): its only stores are the open sequence and one 0x4B = 0, which hands back a buffer
+    // nothing has claimed, so no contract can move because of anything in here. The frames come later
+    // and from pdphyGetSourceCap() - one Get_Source_Cap, and the Request that answers what the source
+    // replies to it.
     //
     // The open sequence is now the vendor's own, in its order (qpnp-pdphy.c:391-406): 0x46 cleared,
     // 0x46 CONTROL_ENABLE set, 0x4C = 0x21, 0x4B = 0. The two 0x46 stores are the enable. 0x4C
@@ -1487,11 +1654,13 @@ class DbyBattery : public IOPMPowerSource {
     //
     // What this sends, and why it cannot move the contract. Get_Source_Cap is a control message of the
     // sink's policy engine: it asks the source to repeat the Source_Capabilities it already sent when
-    // the port attached. It carries no data object and nothing this file sends follows it, so the source
-    // answers one GoodCRC and one Source_Capabilities and its port stays on the contract it already had.
-    // Request, Soft_Reset and Hard_Reset are the messages that can change that contract and none of the
-    // three is built here; 0x62, the byte after the two header bytes and the first data-object byte, is
-    // never written, which is the same statement as "this file has no data object to send".
+    // the port attached. It carries no data object, and on its own it moves nothing: the source answers
+    // one GoodCRC and one Source_Capabilities and its port stays on the contract it already had. What
+    // DOES move the contract is the answer this file now gives to that Source_Capabilities, the
+    // Request - and it is built only there, only once per message, with the RDO the negotiation section
+    // below spells. The Get_Source_Cap that this stage sends is unchanged and still moves nothing;
+    // Soft_Reset and Hard_Reset are never sent in any direction, and a Hard Reset received is repaired
+    // rather than answered.
     //
     // Stage A is the block's own preconditions, each read first and read back after the store:
     //   0x40 MSG_CONFIG     bits 3:0 = 0b0001: revision 1 (PD 2.0) in bits 1:0, power-role bit 2 and
@@ -1502,9 +1671,11 @@ class DbyBattery : public IOPMPowerSource {
     //   0x4C FRAME_FILTER   0x21 = EN_SOP | EN_HARD_RESET, again pdphyListen()'s write, verified here
     //                       because a closed SOP filter makes the poll below meaningless.
     //   0x4B RX_ACKNOWLEDGE a token still set here is a frame latched before this stage's own. It is
-    //                       taken, printed on its own rx-resid row (the source's capabilities may
-    //                       already be in it) and released with 0, so the poll cannot mistake it for an
-    //                       answer to a frame this stage did not send.
+    //                       taken through the same take-and-answer path every other frame uses
+    //                       (pdAnswerFrame()): the source's capabilities may already be in it, and in
+    //                       that case a hex dump would leave the source waiting for a Request. It is
+    //                       then released with 0, so the poll below cannot mistake it for an answer to a
+    //                       frame this stage did not send.
     //
     // Stage B is the frame, at most kPdTxAttempts times:
     //   header 0x60 = 0x47 = type 7 in bits 4:0 | revision 0b01 in bits 7:6
@@ -1513,16 +1684,17 @@ class DbyBattery : public IOPMPowerSource {
     //   TX_CONTROL 0x44 = 0, a settle, then SOP/SEND_MSG/retry-3 (frame type 0 in bits 3:2, SEND_MSG
     //   bit 0, retry 3 in bits 7:5). The 0-then-send pair and the delay between them are the vendor
     //   driver's own shape around that register; the 3 ms is its settle and nothing here measures it.
-    // The message id is the attempt number 0, 1, 2 rather than a counter this file owns: nothing here
-    // has sent a frame before, so the first three ids are what the block's own counter would have said
-    // at attach, and a source that did not answer attempt n still accepts n+1.
+    // The message id comes from pdNextMsgId(), the same single counter every other frame uses. An
+    // attempt number spelled here instead would make pdLastMsgId go backwards the first time this loop
+    // runs, and "the next frame's id differs from the last one's" is the one guarantee a source relies
+    // on when it decides a frame is a retransmission. Each attempt still costs one id, which is why the
+    // three of them are 1, 2, 3 rather than 0, 1, 2.
     //
     // A token is the answer: RX_SIZE 0x48, RX_STATUS 0x4A, at most kPdMaxRxBytes of RX_BUFFER 0x80,
     // then 0x4B = 0 to hand the buffer back. The FIFO bound is a constant, so a size byte that
-    // disagrees with the block's state cannot walk the read past 0x9d. Each of the three takes prints
-    // both the size byte and the number of bytes it actually read, because a FIFO read that stops
-    // answering yields fewer bytes than the size byte promised and the difference is the only evidence
-    // of that.
+    // disagrees with the block's state cannot walk the read past 0x9d. Every take prints both the size
+    // byte and the number of bytes it actually read, because a FIFO read that stops answering yields
+    // fewer bytes than the size byte promised and the difference is the only evidence of that.
     //
     // A token that never appears is the case the row has to make interpretable, and one assumption is
     // open: reading 0x4B may consume the token the poll is waiting for, which would produce a silent
@@ -1538,13 +1710,22 @@ class DbyBattery : public IOPMPowerSource {
     // after the boot has stopped moving. Ten seconds was shorter than that experiment; sixty covers an
     // unplug and a replug. Three things happen in it.
     //   - Every poll reads 0x4B and nothing else (see the constant note for why 0x4A is excluded).
-    //     A token sets: the frame is taken at once and printed with its sequence number and the seconds
-    //     since the window opened, 0x4B is released with 0, and the LOOP CONTINUES - a hot-plug during
-    //     the window produces several frames, and breaking on the first would throw away the rest.
-    //   - Every 8 s the same Get_Source_Cap is sent again with the next message id (0..6), because an
-    //     idle source whose caps this sink missed will not volunteer them and a live transmitter is the
-    //     only thing that can ask. These sends use the stage-B sender and add no register: the write set
-    //     is still 0x60/0x61/0x42/0x44.
+    //     A token sets: the frame is handed to pdAnswerFrame() at once, which takes it, prints its rows
+    //     with its sequence number and the seconds since the window opened, answers a
+    //     Source_Capabilities with one Request, and follows that Request to Accept/PS_RDY. The LOOP
+    //     CONTINUES - a hot-plug during the window produces several frames, and breaking on the first
+    //     would throw away the rest.
+    //   - Every 8 s the same Get_Source_Cap is sent again with the next message id, because an idle
+    //     source whose caps this sink missed will not volunteer them and a live transmitter is the only
+    //     thing that can ask. These sends use the stage-B sender and add no register: the write set is
+    //     still 0x60/0x61/0x42/0x44. They stop as soon as PS_RDY has made a contract - there is then
+    //     nothing left to ask - while the window keeps listening.
+    //     Each ask still opens a 500 ms tight window (kPdHandshakePolls reads of 0x4B at kPdHandshakeMs,
+    //     no sleep at all after a token). It is no longer needed for the 24 ms budget - the window
+    //     itself now polls at that interval - but it is kept, because it is the one place that reads
+    //     0x4B again with ZERO delay after taking a frame, and the GoodCRC a source sends before its
+    //     Source_Capabilities shares the single receive buffer with it. Ten milliseconds is inside the
+    //     budget but it is also ten milliseconds of a 24 ms one; nothing buys them back more cheaply.
     //   - The window closes with one summary row: how many frames were taken, how many polls ran, and
     //     the last 0x4B byte. A failed last read prints 0xff plus its Why on that same row, so "the
     //     window ended closed" and "the window could not be read" never look alike.
@@ -1554,7 +1735,7 @@ class DbyBattery : public IOPMPowerSource {
     // Failure is a row, not a guess. 1..4 name the four stage-A bytes, 5..7 the three stores of the
     // frame, 8 the answer poll and 9 the take; rc is 10+Why for a read, 20+writeByte()'s rc for a store,
     // and 30 for a read-back that disagreed with what was just written. The three stage-A bytes are read
-    // back and their values are on the row; the four transmit bytes are not, for the reason the constant
+    // back and their values are on the row; the ten transmit bytes are not, for the reason the constant
     // list gives. No frame is sent after a failed stage-A byte, and no stage is retried on its own.
     //
     // Cost, and it is a boot cost rather than a first-sample cost. 3.2 s in pdphyListen(), then up to
@@ -1564,10 +1745,15 @@ class DbyBattery : public IOPMPowerSource {
     // bsd_init.c:1314-1315 calls inside bsd_autoconf(). So this cost is spent before the kernel finishes
     // configuring itself: a boot with dby-pd=1 and dby-battery=2 - the two the shipped argument line
     // passes - reaches launchd, and therefore the first published sample, roughly 65 s later than one
-    // without the gate. That is the price of the evidence, paid once per boot, and it is not visible
-    // anywhere as a timeout or an error. The last 0x4B byte read, the last two interrupt bytes and, on
-    // the silent path, one reading of 0x4A are carried out so the rows can be interpreted (see stage B
-    // below and pdIntRow()).
+    // without the gate. A source that does answer adds at most a second of Accept/PS_RDY per
+    // Source_Capabilities on top of that, and a hard reset adds only kPdHardResetGuardMs (50 ms): the
+    // recovery deliberately does NOT sleep through the source's own re-announcement, which is what an
+    // earlier 1700 ms sleep did - it settled past the caps the source had just sent, so the source
+    // reset again and the recovery manufactured resets. What it costs instead is wall time inside the
+    // tail, and the tail's polls never stand still for it. That is the price of the evidence, paid once
+    // per boot, and it is not visible anywhere as a timeout or an error. The last 0x4B byte read, the
+    // last two interrupt bytes and, on the silent path, one reading of 0x4A are carried out so the rows
+    // can be interpreted (see stage B below and pdIntRow()).
     void pdphyGetSourceCap(Sample &s) {
         if (pdTxRan) return;
         pdTxRan = true;
@@ -1580,7 +1766,7 @@ class DbyBattery : public IOPMPowerSource {
         int resid = 0, sent = 0, rxSize = -1;
         unsigned rxStatus = 0xffu, rxBytes = 0;
         int stage = 1, rc = 0;
-        char residHex[64] = "--", hex[64] = "--";
+        char hex[64] = "--";
 
         // ---- stage A: the four bytes that have to agree before a frame may be sent -----------------
         rc = pdShape(kAdPdMsgConfig, 0x0fu, kPdMsgConfigSinkValue, &cfg, s);
@@ -1602,14 +1788,17 @@ class DbyBattery : public IOPMPowerSource {
                 rc = 10 + static_cast<int>(aw);
                 opened = false;
             } else if ((ack & (1u << kPdRxBufferTokenBit)) != 0) {
-                int staleSize = -1;
-                unsigned staleStatus = 0xffu, taken = 0;
-                rc = pdTakeFrame(&staleSize, &staleStatus, &taken, residHex, s);
-                resid = static_cast<int>(taken);
-                if (staleSize >= 0)
-                    kprintf("DbyBattery: pdphy rx-resid size=%d status=0x%02x taken=%u data=%s\n",
-                          staleSize, staleStatus, taken, residHex);
-                opened = rc == 0;
+                // A token already set before this stage's own frame is one the block latched on its
+                // own - and it can be the Source_Capabilities this probe exists for. It goes through
+                // the same take-and-answer path stage C uses, not through a raw hex dump: dumping it
+                // would leave the source waiting out tSenderResponse for a Request that never comes,
+                // and that is a hard reset the probe itself provoked.
+                PdFrame f;
+                if (pdAnswerFrame(0, 0, &f, s) == 0) {
+                    rc = f.rc;
+                    opened = false;
+                }
+                resid = static_cast<int>(f.bytes);
             }
         }
         if (!opened) {
@@ -1626,7 +1815,7 @@ class DbyBattery : public IOPMPowerSource {
         int why = 0;
         unsigned txAck = 0xffu;
         for (unsigned attempt = 0; attempt < kPdTxAttempts && !sent; ++attempt) {
-            rc = pdSendFrame(attempt, &stage, s);
+            rc = pdSendFrame(pdNextMsgId(), &stage, s);
             if (rc != 0) break;
             stage = 8;
             const int token = pdWaitToken(kPdTxPolls, kPdTxPollMs, &why, &txAck, s);
@@ -1637,33 +1826,78 @@ class DbyBattery : public IOPMPowerSource {
             }
             sent = 1;                    // a frame was latched: that is the answer, taken or not
             stage = 9;
-            rc = pdTakeFrame(&rxSize, &rxStatus, &rxBytes, hex, s);
+            // The answer to our own Get_Source_Cap is the most likely frame in the whole boot to BE the
+            // Source_Capabilities, so it is answered here rather than dumped: pdAnswerFrame() takes it,
+            // parses it in memory and, when it is a caps, puts the Request on the wire. `rxSize` is the
+            // byte that framed it (-1 when RX_SIZE did not answer) and `hex` feeds the summary row.
+            PdFrame f;
+            if (pdAnswerFrame(0, 0, &f, s) == 0) rc = f.rc;
+            rxSize = f.size == 0xffu ? -1 : static_cast<int>(f.size);
+            rxStatus = f.status;
+            rxBytes = f.bytes;
+            pdBytesToHex(f.raw, f.bytes, hex);
             break;
         }
 
         // ---- stage C: the sixty-second window, whether or not stage B got an answer ------------------
-        // One read of 0x4B per poll and nothing else. A token is taken at once, printed with its
-        // sequence number and the seconds since the window opened, released with 0x4B = 0, and the loop
-        // goes on: a hot-plug inside the window produces several frames and every one of them is
-        // evidence, so breaking on the first would throw the experiment away. A read that stops
-        // answering ends the window instead of spending 60 s on a block that cannot be read, and the
-        // summary row below then prints 0xff plus that Why rather than a value.
+        // One read of 0x4B per poll and nothing else. A token is taken at once and handed to
+        // pdAnswerFrame(), which prints the frame's rows, answers a Source_Capabilities with one
+        // Request and follows that to Accept/PS_RDY; the loop then goes on, because a hot-plug inside
+        // the window produces several frames and every one of them is evidence, so breaking on the
+        // first would throw the experiment away. A read that stops answering ends the window instead of
+        // spending 60 s on a block that cannot be read, and the summary row below then prints 0xff plus
+        // that Why rather than a value.
         unsigned tailAck = 0xffu, tailFrames = 0, tailPolls = 0, tailPokes = 0;
         int tailWhy = static_cast<int>(kWhyOk);
         for (unsigned poll = 0; poll < kPdTailPolls; ++poll) {
             const unsigned at = (poll * kPdTailMs) / 1000u;   // whole seconds since the window opened
-            // Every 80 polls = 8 s, the same control frame goes out again with the next message id.
-            // Nothing new is written: pdSendFrame() is stage B's sender, byte for byte.
-            if (poll != 0 && poll % kPdTailPokePolls == 0) {
+            // Every 800 polls = 8 s, the same control frame goes out again with the next message id.
+            // Nothing new is written: pdSendFrame() is stage B's sender, byte for byte. Once a contract
+            // is up the repeats stop - there is nothing left to ask a source whose capabilities this
+            // sink is already running on - while the window keeps listening either way.
+            //
+            // `resetAsk` is the one exception to the 8 s cadence, and it exists because of the hard
+            // reset: a source re-announces its capabilities ~600-1000 ms after one, so the probe must
+            // listen first and ask second. If kPdQuietAskMs passes with no frame of any kind, one ask
+            // goes out and the ordinary cadence takes over again. It is gated on pdAwaitCaps, so a
+            // window that has never seen a reset keeps exactly the 8 s shape it had.
+            const bool resetAsk = pdAwaitCaps && pdQuietMs >= kPdQuietAskMs;
+            if (!pdContract && poll != 0 && (poll % kPdTailPokePolls == 0 || resetAsk)) {
                 int pokeStage = 5;
-                const int prc = pdSendFrame(tailPokes % kPdTailMsgIds, &pokeStage, s);
+                const int prc = pdSendFrame(pdNextMsgId(), &pokeStage, s);
+                pdAwaitCaps = false;   // one ask; either the caps comes back or the 8 s cadence resumes
+                pdQuietMs = 0u;
                 if (prc == 0) {
                     kprintf("DbyBattery: pd tail poke#%u at=%us\n", tailPokes, at);
+                    // The tight window this ask opens. The tail's own interval is now 10 ms, so this
+                    // loop is no longer what makes tSenderResponse reachable - it is what makes the
+                    // SECOND frame cheap. A source answers with a GoodCRC and then its
+                    // Source_Capabilities within microseconds, and both share one receive buffer, so
+                    // the re-read after a token is deliberately not delayed at all: the caps behind the
+                    // GoodCRC is taken with the buffer still hot and pdAnswerFrame() then runs the whole
+                    // Request/Accept/PS_RDY exchange from it.
+                    for (unsigned ask = 0; ask < kPdHandshakePolls && !pdContract; ++ask) {
+                        uint8_t askAck = 0;
+                        const Why aw2 = readByte(kPpidPdphy, kAdPdRxAcknowledge, &askAck, s);
+                        ++tailPolls;
+                        if (aw2 != kWhyOk) {
+                            tailAck = 0xffu;
+                            tailWhy = static_cast<int>(aw2);
+                            break;
+                        }
+                        tailAck = static_cast<unsigned>(askAck);
+                        if ((askAck & (1u << kPdRxBufferTokenBit)) != 0) {
+                            pdTailToken(at, &tailFrames, s);
+                            continue;   // no sleep: the answer to the GoodCRC may be right behind it
+                        }
+                        IOSleep(kPdHandshakeMs);
+                    }
                 } else {
                     kprintf("DbyBattery: pd tail poke#%u at=%us rc=%d stage=%d\n", tailPokes, at, prc,
                           pokeStage);
                 }
                 ++tailPokes;
+                if (tailWhy != static_cast<int>(kWhyOk)) break;
             }
             uint8_t ack = 0;
             const Why aw = readByte(kPpidPdphy, kAdPdRxAcknowledge, &ack, s);
@@ -1674,19 +1908,8 @@ class DbyBattery : public IOPMPowerSource {
                 break;
             }
             tailAck = static_cast<unsigned>(ack);
-            if ((ack & (1u << kPdRxBufferTokenBit)) != 0) {
-                int frameSize = -1;
-                unsigned frameStatus = 0xffu, frameBytes = 0;
-                char frameHex[64] = "--";
-                const int trc = pdTakeFrame(&frameSize, &frameStatus, &frameBytes, frameHex, s);
-                if (trc != 0) {
-                    kprintf("DbyBattery: pd tail take failed at=%us rc=%d\n", at, trc);
-                } else {
-                    ++tailFrames;
-                    kprintf("DbyBattery: pd tail frame#%u at=%us size=%d status=0x%02x bytes=%u data=%s\n",
-                          tailFrames, at, frameSize, frameStatus, frameBytes, frameHex);
-                }
-            }
+            if ((ack & (1u << kPdRxBufferTokenBit)) != 0) pdTailToken(at, &tailFrames, s);
+            pdQuietMs += kPdTailMs;
             if (poll + 1u < kPdTailPolls) IOSleep(kPdTailMs);
         }
         // The second interrupt row closes the window: the pair of them is what says whether the block's
@@ -1830,29 +2053,26 @@ class DbyBattery : public IOPMPowerSource {
 
     // ---- dby-pd=1: the interrupt pair, the block's own history --------------------------------------
     //
-    // 0x10 INT_RT_STS is what is pending now; 0x11 INT_LATCHED_STS is what was pending at some point
+    // 0x10 INT_RT_STS is what is pending now; 0x18 INT_LATCHED_STS is what was pending at some point
     // since the last clear, and it is the reason this row exists. The PHY's silence has two candidate
     // explanations that no frame row can separate - the far end does not speak PD, or this block's
     // analog front end was never powered (the vendor pd_phy_open()'s first step enables `vdd-pdphy`,
     // which this file has never done). A non-zero latched byte rules the second one out without needing
     // a single correct frame: the PHY cannot latch an edge it never received, so a bit set there says
-    // it was powered and listening at that moment. The pair is read twice, at the opposite ends of the
-    // long window, so a difference between the two rows is an event this boot actually lived through.
+    // it was powered and listening at that moment. The pair is read at the opposite ends of the long
+    // window and once more right after a Request (pdTxLatchRow()), so a difference between the rows is
+    // an event this boot actually lived through.
     //
     // Nothing is ever written here. The latched byte is left exactly as the hardware set it: the
-    // block's INT_CLEAR (0x12/0x13) is not on this file's write list and must not be added, because
-    // clearing it would erase the only record that predates this boot.
+    // block's INT_LATCHED_CLR (0x14, and 0x15/0x16 beside it) is not on this file's write list and must
+    // not be added, because clearing it would erase the only record that predates this boot. 0x11
+    // INT_SET_TYPE is not read either: it is the edge/level configuration, not a status.
     //
     // `at` is the caller's label ("pre" before pdphyListen()'s first store, "post" once the tail has
-    // closed). A byte that did not answer prints -1 with its Why instead of a value, because 0x00 is
-    // both a real answer and here the most interesting one; the two must never look alike.
+    // closed, "after-request" from the transmit path). A byte that did not answer prints -1 with its
+    // Why instead of a value, because 0x00 is both a real answer and here the most interesting one; the
+    // two must never look alike.
     void pdIntRow(const char *at, Sample &s) {
-        // The DT declares eight interrupts on <0x2 0x17 n>, so this block has eight bits and the names
-        // below are in the order the node lists them. That order is inferred from the DT, not measured
-        // one name at a time; a set bit is a fact, the name beside it is the best available reading.
-        static const char *const kIrqNames[kPdIntBits] = {
-            "sig-tx", "sig-rx", "msg-tx", "msg-rx",
-            "msg-tx-failed", "msg-tx-discarded", "msg-rx-discarded", "fr-swap"};
         uint8_t rt = 0, lat = 0;
         const Why wRt = readByte(kPpidPdphy, kAdPdIntRtSts, &rt, s);
         const Why wLat = readByte(kPpidPdphy, kAdPdIntLatchedSts, &lat, s);
@@ -1864,6 +2084,18 @@ class DbyBattery : public IOPMPowerSource {
         else kprintf("-1(why=%d)", static_cast<int>(wLat));
         kprintf("\n");
         if (wLat != kWhyOk || lat == 0) return;
+        pdLatchNames(at, lat);
+    }
+
+    // The bit decode the interrupt rows share: one line naming every set bit and, from the DT node's
+    // IRQ order, the event it stands for. The DT declares eight interrupts on <0x2 0x17 n>, so the
+    // block has eight bits and these names are in the order the node lists them. That order is
+    // inferred from the DT and not measured one name at a time: a set bit is a fact, the name beside
+    // it is the best available reading.
+    void pdLatchNames(const char *at, uint8_t lat) {
+        static const char *const kIrqNames[kPdIntBits] = {
+            "sig-tx", "sig-rx", "msg-tx", "msg-rx",
+            "msg-tx-failed", "msg-tx-discarded", "msg-rx-discarded", "fr-swap"};
         unsigned set = 0;
         for (unsigned i = 0; i < kPdIntBits; ++i) if (((lat >> i) & 1u) != 0) ++set;
         kprintf("DbyBattery: pdphyrq latched at=%s set=%u", at, set);
@@ -1893,46 +2125,10 @@ class DbyBattery : public IOPMPowerSource {
         return back == want ? 0 : 30;
     }
 
-    // `count` bytes of the RX FIFO at 0x80 as lowercase hex. `hex` is 64 bytes because the bound is
-    // kPdMaxRxBytes = 30, i.e. 60 characters plus a terminator; a byte that does not answer ends the
-    // string where it stopped, and no byte at all is printed as "--" rather than as a zero.
-    unsigned pdHex(unsigned count, char *hex, Sample &s) {
-        static const char kDigits[] = "0123456789abcdef";
-        unsigned at = 0, got = 0;
-        for (unsigned i = 0; i < count; ++i) {
-            uint8_t v = 0;
-            if (readByte(kPpidPdphy, static_cast<uint8_t>(kAdPdRxBuffer + i), &v, s) != kWhyOk) break;
-            hex[at++] = kDigits[v >> 4];
-            hex[at++] = kDigits[v & 0x0fu];
-            ++got;
-        }
-        if (got == 0) { hex[0] = '-'; hex[1] = '-'; at = 2; }
-        hex[at] = 0;
-        return got;
-    }
-
-    // Takes the frame the token belongs to: RX_SIZE 0x48, RX_STATUS 0x4A, at most kPdMaxRxBytes bytes
-    // of RX_BUFFER 0x80, then the token released with 0x4B = 0, the only value this file ever writes
-    // there and the vendor driver's own consume. `size` keeps -1 when RX_SIZE did not answer, `hex` is
-    // always NUL-terminated, and the answer is 0, 10+Why or 20+writeByte()'s rc.
-    int pdTakeFrame(int *size, unsigned *status, unsigned *taken, char *hex, Sample &s) {
-        uint8_t sz = 0, st = 0;
-        Why w = readByte(kPpidPdphy, kAdPdRxSize, &sz, s);
-        if (w != kWhyOk) return 10 + static_cast<int>(w);
-        w = readByte(kPpidPdphy, kAdPdRxStatus, &st, s);
-        if (w != kWhyOk) return 10 + static_cast<int>(w);
-        *size = static_cast<int>(sz);
-        *status = static_cast<unsigned>(st);
-        unsigned n = static_cast<unsigned>(sz) + 1u;
-        if (n > kPdMaxRxBytes) n = kPdMaxRxBytes;
-        *taken = pdHex(n, hex, s);
-        const int rc = writeByte(kPpidPdphy, kAdPdRxAcknowledge, 0x00u, s);
-        return rc == 0 ? 0 : 20 + rc;
-    }
-
     // The three stores and the two-delay shape that put one Get_Source_Cap on the wire. `stage` is
     // advanced to the caller's numbering of the store being attempted (5 header, 6 size, 7 control), so
-    // an abort names the register rather than the function. Answers 0 or 20+writeByte()'s rc.
+    // an abort names the register rather than the function. Answers 0 or 20+writeByte()'s rc, and
+    // records the id the block actually took, so pdNextMsgId() can hand the next frame the one after it.
     int pdSendFrame(unsigned msgid, int *stage, Sample &s) {
         const uint8_t hdrLo = static_cast<uint8_t>(kPdMsgTypeGetSourceCap | (kPdSpecRev2 << 6));
         const uint8_t hdrHi = static_cast<uint8_t>((msgid << 1) & 0x0eu);
@@ -1949,7 +2145,9 @@ class DbyBattery : public IOPMPowerSource {
         if (rc != 0) return 20 + rc;
         IOSleep(kPdTxSettleMs);
         rc = writeByte(kPpidPdphy, kAdPdTxControl, kPdTxControlSend, s);
-        return rc != 0 ? 20 + rc : 0;
+        if (rc != 0) return 20 + rc;
+        pdLastMsgId = msgid & kPdHdrIdMask;
+        return 0;
     }
 
     // 1 = a frame is latched, 0 = the window closed with no frame, -1 = the token byte stopped
@@ -1971,6 +2169,559 @@ class DbyBattery : public IOPMPowerSource {
             if (poll + 1u < polls) IOSleep(ms);
         }
         return 0;
+    }
+
+    // ---- dby-pd=1, the sink side: Source_Capabilities -> Request -> Accept -> PS_RDY --------------
+    //
+    // THE WINDOW. A sink has to answer a Source_Capabilities inside tSenderResponse, which the spec
+    // puts at 24-30 ms (pd.h:666 spells 60 ms and says in the same comment that the value is relaxed;
+    // the vendor policy engine uses 26 ms). Everything between the token appearing in 0x4B and the
+    // store that hands the Request to the block therefore happens in ONE pass, with no logging in it
+    // and no register read twice:
+    //
+    //   1  0x44 = 0          quiesce the transmitter FIRST, so the block's own settle overlaps the FIFO
+    //                        reads instead of following them
+    //   1  0x48 RX_SIZE      the frame's length (count-1, the "+1" upstream's driver applies)
+    //   1  0x4A RX_STATUS    the frame type in bits 2:0; anything but SOP is a reset, not a message
+    //   N  0x80..0x80+N-1    the frame itself, at most 30 bytes, one transaction per byte
+    //   1  0x4B = 0          hand the receive buffer back BEFORE the Request: the vendor and the kernel
+    //                        both refuse a transmit while this byte is non-zero, and until it is zero
+    //                        a token still claims the buffer for software
+    //   2  0x60/0x61         the Request's header
+    //   4  0x62..0x65        its one data object, the RDO, little endian
+    //   1  0x42 = 5          header (2 bytes) + one object (4), minus one
+    //   1  0x44 = 0          the vendor's own pre-send quiesce
+    //   1  0x44 = 0x61       SOP, retry 3, SEND_MSG
+    //
+    // That is 13 + N transactions: 27 for a three-PDO answer, at most 43 at the 30-byte ceiling. One
+    // SPMI transaction is a command word plus a bounded DONE poll with no sleep in it (spmiAttempt(),
+    // kPolls), so the window is microseconds of bus plus the 3 ms settle - inside 24 ms unless a
+    // transaction ever waits out its whole DONE poll, which would be a dead arbiter rather than a
+    // slow one. The frame is parsed out of the stack copy pdTakeFrameFast() made; nothing re-reads the
+    // FIFO, and every kprintf for this frame happens after the Request has been handed to the block.
+    //
+    // THE CHOICE, deliberately the simplest rule that lands on this port's own caps:
+    //   1. walk every object, keep the Fixed ones (type 0); a non-Fixed object is printed and skipped
+    //   2. prefer the HIGHEST voltage in 9.0-9.5 V (the DT caps this port at 9 V, the band absorbs a
+    //      source that rounds), and fall back to the 5 V supply - the highest-current one of those
+    //   3. op = min(that PDO's maximum current, this sink's ceiling for the tier: 1.5 A at 9 V, 2 A at
+    //      5 V); max = op, because a sink that asks for exactly what it will draw never over-commits
+    //   4. RDO = (position)<<28 | USB_COMM | NO_SUSPEND | (op/10)<<10 | (max/10)
+    // The position is the object's place in the message, 1-BASED, and it is what the RDO must carry;
+    // an off-by-one here asks for a supply the source does not have and earns a Reject.
+    //
+    // WHAT IS NOT DONE. A rejected Request is never retried with another PDO: the spec's answer to a
+    // Reject is to wait for new capabilities, and a sink that walks its own list is arguing with the
+    // source. No Request is sent twice - the block's retry-3 is the only retransmission. Soft_Reset,
+    // Hard_Reset, PR_Swap and DR_Swap are never sent, and a Hard Reset RECEIVED is repaired by
+    // pdHardResetRecover() rather than answered.
+
+    // The message id the next frame that leaves has to carry, and the only writer of pdLastMsgId. The
+    // spec requires an id different from the previous frame's (a receiver drops the repeat as a
+    // retransmission), and the field is three bits wide, so it wraps 0..7.
+    unsigned pdNextMsgId() {
+        pdLastMsgId = (pdLastMsgId + 1u) & kPdHdrIdMask;
+        return pdLastMsgId;
+    }
+
+    // One received frame, straight out of the FIFO. `raw` is the whole message including its header,
+    // so the parser never touches a register; `size` and `status` keep 0xff when their read failed,
+    // which is not a register value, and `bytes` is how many FIFO bytes actually answered. `rel` is the
+    // verdict of the best-effort 0x4B release this take attempts after a failure: 0 when it landed (or
+    // when it was the take's own final store), 1..5 when writeByte() refused even that.
+    struct PdFrame {
+        unsigned size;
+        unsigned status;
+        unsigned bytes;
+        uint8_t raw[kPdMaxRxBytes];
+        int rc;
+        int rel;
+    };
+
+    // Hand the receive buffer back, and answer writeByte()'s verdict instead of swallowing it. Only
+    // ever 0x00: until this store the token is software-owned, and a take that ends without it leaves
+    // the SAME token set for the next poll. At 10 ms and 6000 polls that is not one stuck frame, it is
+    // thousands of identical rows in a console ring that holds a few hundred - which would push the
+    // rows that actually matter out of the record.
+    int pdReleaseRx(Sample &s) {
+        return writeByte(kPpidPdphy, kAdPdRxAcknowledge, 0x00u, s);
+    }
+
+    // The receive half, in the order the window above names. Answers 0, 10+Why or 20+writeByte()'s rc,
+    // and always fills `f`, so a failed take can still print what it did get. EVERY failure path
+    // releases the buffer before returning: see pdReleaseRx() for why that is not optional.
+    int pdTakeFrameFast(PdFrame *f, Sample &s) {
+        f->size = 0xffu;
+        f->status = 0xffu;
+        f->bytes = 0;
+        f->rc = 0;
+        f->rel = 0;
+        int rc = writeByte(kPpidPdphy, kAdPdTxControl, 0x00u, s);
+        if (rc != 0) { f->rc = 20 + rc; f->rel = pdReleaseRx(s); return f->rc; }
+        uint8_t sz = 0, st = 0;
+        Why w = readByte(kPpidPdphy, kAdPdRxSize, &sz, s);
+        if (w != kWhyOk) {
+            f->rc = 10 + static_cast<int>(w);
+            f->rel = pdReleaseRx(s);
+            return f->rc;
+        }
+        w = readByte(kPpidPdphy, kAdPdRxStatus, &st, s);
+        if (w != kWhyOk) {
+            f->rc = 10 + static_cast<int>(w);
+            f->rel = pdReleaseRx(s);
+            return f->rc;
+        }
+        f->size = static_cast<unsigned>(sz);
+        f->status = static_cast<unsigned>(st);
+        unsigned n = static_cast<unsigned>(sz) + 1u;
+        if (n > kPdMaxRxBytes) n = kPdMaxRxBytes;
+        for (unsigned i = 0; i < n; ++i) {
+            uint8_t v = 0;
+            if (readByte(kPpidPdphy, static_cast<uint8_t>(kAdPdRxBuffer + i), &v, s) != kWhyOk) break;
+            f->raw[f->bytes++] = v;
+        }
+        // The release is neither optional nor deferrable: while 0x4B is non-zero the token still claims
+        // the buffer, nothing new can be latched into it, and the transmit path is refused. The store's
+        // verdict is the last thing this take can fail on, and it fails BEFORE a Request is built.
+        rc = pdReleaseRx(s);
+        f->rel = rc;
+        if (rc != 0) { f->rc = 20 + rc; return f->rc; }
+        return 0;
+    }
+
+    // The Request, in the window's order. `wr` is the writeByte() verdict of the store that failed (0
+    // when the frame went out), which is what the caller's row prints. Answers 0 or 20+writeByte()'s rc.
+    int pdSendRequest(unsigned msgid, uint32_t rdo, int *wr, Sample &s) {
+        const uint8_t hdrLo = static_cast<uint8_t>(kPdRequestHeader & 0xffu);
+        const uint8_t hdrHi = static_cast<uint8_t>(((kPdRequestHeader >> 8) & 0xf0u) |
+                                                   ((msgid << 1) & 0x0eu));
+        int rc = writeByte(kPpidPdphy, kAdPdTxBufferHdr, hdrLo, s);
+        if (rc != 0) { *wr = rc; return 20 + rc; }
+        rc = writeByte(kPpidPdphy, kAdPdTxBufferHdrHi, hdrHi, s);
+        if (rc != 0) { *wr = rc; return 20 + rc; }
+        for (unsigned i = 0; i < 4u; ++i) {
+            rc = writeByte(kPpidPdphy, static_cast<uint8_t>(kAdPdTxBufferData + i),
+                           static_cast<uint8_t>((rdo >> (8u * i)) & 0xffu), s);
+            if (rc != 0) { *wr = rc; return 20 + rc; }
+        }
+        rc = writeByte(kPpidPdphy, kAdPdTxSize, kPdTxSizeHeaderOneObj, s);
+        if (rc != 0) { *wr = rc; return 20 + rc; }
+        rc = writeByte(kPpidPdphy, kAdPdTxControl, 0x00u, s);
+        if (rc != 0) { *wr = rc; return 20 + rc; }
+        IOSleep(kPdTxSettleMs);
+        rc = writeByte(kPpidPdphy, kAdPdTxControl, kPdTxControlSend, s);
+        *wr = rc;
+        if (rc != 0) return 20 + rc;
+        pdLastMsgId = msgid & kPdHdrIdMask;
+        return 0;
+    }
+
+    // The hex string the rows print, for a frame that is already on the stack: two characters per byte,
+    // the same form the old FIFO read produced, "--" for no bytes, so a row looks the same whichever
+    // path took the frame. `hex` is 64 bytes because the FIFO bound is kPdMaxRxBytes = 30
+    // (static_assert above).
+    void pdBytesToHex(const uint8_t *raw, unsigned count, char *hex) {
+        static const char kDigits[] = "0123456789abcdef";
+        unsigned at = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            hex[at++] = kDigits[raw[i] >> 4];
+            hex[at++] = kDigits[raw[i] & 0x0fu];
+        }
+        if (count == 0u) { hex[0] = '-'; hex[1] = '-'; at = 2; }
+        hex[at] = 0;
+    }
+
+    // The interrupt pair immediately after a frame leaves, and the row that separates "the source never
+    // heard us" from "the block never sent us": msg-tx (bit 2) set means the frame went out, msg-tx-
+    // failed (bit 4) or msg-tx-discarded (bit 5) means it did not, and msg-rx (bit 3) set means an
+    // answer was already latched by the time this row was read. A byte that did not answer prints
+    // -1(why=N) instead of a value, the same rule every other row here follows.
+    void pdTxLatchRow(Sample &s) {
+        uint8_t rt = 0, lat = 0;
+        const Why wRt = readByte(kPpidPdphy, kAdPdIntRtSts, &rt, s);
+        const Why wLat = readByte(kPpidPdphy, kAdPdIntLatchedSts, &lat, s);
+        if (wRt == kWhyOk && wLat == kWhyOk) {
+            kprintf("DbyBattery: pd tx-latch at=after-request rt=0x%02x lat=0x%02x\n",
+                  static_cast<unsigned>(rt), static_cast<unsigned>(lat));
+        } else {
+            kprintf("DbyBattery: pd tx-latch at=after-request rt=");
+            if (wRt == kWhyOk) kprintf("0x%02x", static_cast<unsigned>(rt));
+            else kprintf("-1(why=%d)", static_cast<int>(wRt));
+            kprintf(" lat=");
+            if (wLat == kWhyOk) kprintf("0x%02x", static_cast<unsigned>(lat));
+            else kprintf("-1(why=%d)", static_cast<int>(wLat));
+            kprintf("\n");
+        }
+        if (wLat == kWhyOk && lat != 0) pdLatchNames("after-request", lat);
+    }
+
+    // A Hard Reset - and why this function has to exist at all. It is not a PD message: it is a
+    // signalling level on the CC lines, reported as a non-SOP frame type in RX_STATUS rather than as a
+    // header, and the vendor's handler answers it by clearing FRAME_FILTER 0x4C to 0 and letting
+    // pd_phy_open() put it back. This probe never runs the open flow, so after a hard reset the SOP
+    // filter would stay closed and every later frame would be dropped in silence - exactly the failure
+    // the 0x4C = 0x21 write was added to fix.
+    //
+    // The stores are the vendor open's own, and 0x46 is written as the vendor writes it: CONTROL_ENABLE
+    // is CLEARED and then SET, not merely OR-ed. The block wants the 0 -> 1 edge (the vendor's open is
+    // exactly that pair, qpnp-pdphy.c:391-406), so an OR would leave a disabled block looking enabled
+    // in the readback while its state machine never restarted.
+    //
+    // What it deliberately does NOT do is sleep through the source's recovery. A vendor source
+    // re-announces its capabilities 600-1000 ms after the reset and then waits tSenderResponse for the
+    // Request; a blind 1700 ms sleep, which this function used to do, wakes up after that announcement
+    // has been latched and ignored, so the source resets again and the recovery becomes a loop that
+    // manufactures resets. Instead the function settles for kPdHardResetGuardMs and returns, leaving the
+    // waiting to the tail's polls; the tail asks once itself only if kPdQuietAskMs passes with no frame
+    // at all (pdAwaitCaps). pdLastMsgId is stepped so the Request that answers the re-announced
+    // capabilities still carries an id no earlier frame used.
+    void pdHardResetRecover(Sample &s) {
+        uint8_t en = 0;
+        const Why w = readByte(kPpidPdphy, kAdPdEnControl, &en, s);
+        int rc = 0;
+        if (w != kWhyOk) rc = 10 + static_cast<int>(w);
+        else {
+            // The edge the block wants: clear bit 0, then set it. The other seven bits are the
+            // firmware's and are carried through both stores unchanged.
+            const uint8_t off = static_cast<uint8_t>(en & ~(1u << kPdEnControlEnableBit));
+            const uint8_t on = static_cast<uint8_t>(off | (1u << kPdEnControlEnableBit));
+            rc = writeByte(kPpidPdphy, kAdPdEnControl, off, s);
+            if (rc == 0) rc = writeByte(kPpidPdphy, kAdPdEnControl, on, s);
+            if (rc == 0) rc = writeByte(kPpidPdphy, kAdPdFrameFilter, kPdFrameFilterSinkValue, s);
+            if (rc == 0) rc = writeByte(kPpidPdphy, kAdPdRxAcknowledge, 0x00u, s);
+        }
+        kprintf("DbyBattery: pd hreset recovered\n");
+        if (rc != 0) kprintf("DbyBattery: pd hreset recover rc=%d\n", rc);
+        pdContract = false;
+        pdAwaitCaps = true;
+        pdQuietMs = 0u;
+        pdLastMsgId = (pdLastMsgId + 1u) & kPdHdrIdMask;
+        IOSleep(kPdHardResetGuardMs);
+    }
+
+    // ── the one receive path ────────────────────────────────────────────────────────────────────────
+    // Every place that can be handed a frame - the stale token stage A finds before its own ask,
+    // stage B's own answer, the tail's polls, and a frame that arrives while the handshake is waiting -
+    // goes through pdAnswerFrame(): the hardware take (pdTakeFrameFast, silent), then pdHandleFrame
+    // (memory, then a Request, then the rows). The old shape, where stage A and stage B only dumped the
+    // frame's hex and left the answer to the tail, was a defect and not a simplification: the one path
+    // GUARANTEED to carry Source_Capabilities is stage B's own answer to Get_Source_Cap, and a hex dump
+    // there leaves a healthy source waiting out tSenderResponse and then resetting the port, on every
+    // boot, forever. A frame is answered wherever it is found, or it is not answered at all.
+
+    // One Source_Capabilities, decoded, plus the Request that answers it. Stack only, and filled without
+    // a single kprintf: everything the rows need survives in here, which is what lets the rows be printed
+    // after the frame has left instead of inside the window.
+    struct PdCaps {
+        unsigned n;        // objects the header claims
+        unsigned id;       // the source's message id for this caps frame
+        unsigned objs;     // objects actually decoded (a short read ends the walk)
+        unsigned raw[kPdMaxSourcePdOs];
+        unsigned type[kPdMaxSourcePdOs];
+        unsigned mv[kPdMaxSourcePdOs];
+        unsigned ma[kPdMaxSourcePdOs];
+        unsigned idx;      // 1-based position of the chosen object, 0 = nothing usable
+        unsigned v;        // the chosen voltage, mV
+        unsigned pdoMa;    // that object's own maximum current, mA
+        unsigned op;       // what the RDO asks for, mA
+        unsigned max;      // the RDO's maximum, mA (== op)
+        unsigned msgid;    // the id the Request carries
+        uint32_t rdo;
+        int src;           // pdSendRequest()'s verdict: 0 = the frame went out
+        int wr;            // the store that failed, 0 = all of them landed
+    };
+
+    // Decode the objects and choose a supply. Pure: no register access, no printing. A Fixed PDO whose
+    // voltage or current decodes to zero is not an offer and is skipped - an RDO built on one would ask
+    // for a supply the source does not have, which is a Reject at best and a reset at worst.
+    void pdChooseCaps(const PdFrame &f, unsigned hdr, PdCaps *c) {
+        c->n = (hdr >> kPdHdrCntShift) & kPdHdrCntMask;
+        c->id = (hdr >> kPdHdrIdShift) & kPdHdrIdMask;
+        unsigned bestIdx = 0, bestMv = 0, bestMa = 0;
+        unsigned fiveIdx = 0, fiveMv = 0, fiveMa = 0;
+        for (unsigned i = 0; i < c->n && i < kPdMaxSourcePdOs; ++i) {
+            const unsigned off = 2u + 4u * i;
+            if (off + 4u > f.bytes) break;
+            const uint32_t pdo = static_cast<uint32_t>(f.raw[off]) |
+                                 (static_cast<uint32_t>(f.raw[off + 1u]) << 8) |
+                                 (static_cast<uint32_t>(f.raw[off + 2u]) << 16) |
+                                 (static_cast<uint32_t>(f.raw[off + 3u]) << 24);
+            const unsigned pt = static_cast<unsigned>((pdo >> kPdPdoTypeShift) & kPdPdoTypeMask);
+            const unsigned v = pt == kPdPdoTypeFixed
+                ? ((pdo >> kPdPdoVShift) & kPdPdoVMask) * kPdPdoVPerLsb : 0u;
+            const unsigned a = pt == kPdPdoTypeFixed
+                ? (pdo & kPdPdoIMask) * kPdPdoIPerLsb : 0u;
+            c->raw[c->objs] = pdo;
+            c->type[c->objs] = pt;
+            c->mv[c->objs] = v;
+            c->ma[c->objs] = a;
+            ++c->objs;
+            if (pt != kPdPdoTypeFixed) continue;
+            if (v == 0u || a == 0u) continue;
+            if (v >= kPdSinkCap9vMv && v <= kPdSinkCap9vTopMv) {
+                if (v > bestMv || (v == bestMv && a > bestMa)) {
+                    bestIdx = i + 1u; bestMv = v; bestMa = a;
+                }
+            } else if (v >= kPdSinkCap5vMv && v <= kPdSinkCap5vTopMv) {
+                if (fiveIdx == 0u || a > fiveMa) { fiveIdx = i + 1u; fiveMv = v; fiveMa = a; }
+            }
+        }
+        unsigned idx = 0, v = 0, ma = 0;
+        if (bestIdx != 0u) { idx = bestIdx; v = bestMv; ma = bestMa; }
+        else if (fiveIdx != 0u) { idx = fiveIdx; v = fiveMv; ma = fiveMa; }
+        c->idx = idx;
+        c->v = v;
+        c->pdoMa = ma;
+        if (idx == 0u) return;
+        const unsigned cap = (v >= kPdSinkCap9vMv && v <= kPdSinkCap9vTopMv)
+            ? kPdSinkOp9vMa : kPdSinkOp5vMa;
+        c->op = ma < cap ? ma : cap;
+        c->max = c->op;
+        c->rdo = (static_cast<uint32_t>(idx) << kPdRdoObjPosShift) | kPdRdoUsbComm |
+                 kPdRdoNoSuspend |
+                 (((c->op / kPdRdoIPerLsb) & kPdRdoMaxMask) << kPdRdoOpShift) |
+                 ((c->max / kPdRdoIPerLsb) & kPdRdoMaxMask);
+    }
+
+    // The answer itself: choose, then put the Request on the wire. No kprintf - the rows are the caller's
+    // and they run after this returns, which is what keeps the window to register traffic.
+    void pdAnswerCaps(const PdFrame &f, unsigned hdr, PdCaps *c, Sample &s) {
+        pdChooseCaps(f, hdr, c);
+        if (c->idx == 0u) return;
+        c->msgid = pdNextMsgId();
+        c->src = pdSendRequest(c->msgid, c->rdo, &c->wr, s);
+    }
+
+    // The one row every taken frame gets, whatever it turns out to be.
+    void pdFrameRow(unsigned frameNo, unsigned at, const PdFrame &f) {
+        char hex[64] = "--";
+        pdBytesToHex(f.raw, f.bytes, hex);
+        kprintf("DbyBattery: pd tail frame#%u at=%us size=%u status=0x%02x bytes=%u data=%s\n", frameNo,
+              at, f.size, f.status, f.bytes, hex);
+    }
+
+    // Every row of one caps answer, in the order this file has always printed them. Only ever called
+    // after pdAnswerCaps(), i.e. after the Request has been stored or refused - and `sent` is printed
+    // only when it really was sent, so a failed store never appears as a sent frame.
+    void pdCapsRows(unsigned frameNo, unsigned at, const PdFrame &f, unsigned hdr, const PdCaps &c,
+                    Sample &s) {
+        pdFrameRow(frameNo, at, f);
+        kprintf("DbyBattery: pd src-cap n=%u hdr=0x%04x id=%u\n", c.n, hdr, c.id);
+        for (unsigned i = 0; i < c.objs; ++i)
+            kprintf("DbyBattery: pd pdo#%u type=%u v=%umV i=%umA raw=0x%08x\n", i + 1u, c.type[i],
+                  c.mv[i], c.ma[i], c.raw[i]);
+        if (c.idx == 0u) {
+            kprintf("DbyBattery: pd no-pdo n=%u objs=%u\n", c.n, c.objs);
+            return;
+        }
+        kprintf("DbyBattery: pd chose idx=%u v=%umV op=%umA max=%umA rdo=0x%08x\n", c.idx, c.v, c.op,
+              c.max, c.rdo);
+        if (c.src != 0) {
+            kprintf("DbyBattery: pd request abort rc=%d wr=%d\n", c.src, c.wr);
+            return;
+        }
+        kprintf("DbyBattery: pd request sent msgid=%u wr=%d\n", c.msgid, c.wr);
+        pdTxLatchRow(s);
+    }
+
+    // The frame, once it is on the stack. `frameNo` is the tail's counter (0 for a frame taken before the
+    // window opened) and `at` is the whole seconds since the window opened; both only reach rows that
+    // print after the Request. pdQuiet is set by the caller and is cleared here the moment the window is
+    // over - at the first row, or before the first early return, whichever comes first.
+    void pdHandleFrame(unsigned frameNo, unsigned at, const PdFrame &f, Sample &s) {
+        if (f.rc != 0) {
+            pdQuiet = false;
+            // `rel` is the best-effort 0x4B release the failed take attempted (pdTakeFrameFast), so a
+            // row that says "the take failed" also says whether the buffer went back. A rel that is not
+            // 0 is the case pdTailToken() stands down for: the token is still set.
+            kprintf("DbyBattery: pd tail take failed at=%us rc=%d rel=%d\n", at, f.rc, f.rel);
+            return;
+        }
+        pdQuietMs = 0u;    // any frame, of any kind, restarts the post-reset wait
+        if ((f.status & kPdRxFrameTypeMask) != 0u) {
+            // Not SOP, so not a message with a header: a Hard Reset (or a cable reset) was signalled.
+            // Checked FIRST - a hard reset carries no header at all, so the frame can be shorter than two
+            // bytes, and a byte pattern that happens to parse as a caps header must never be answered
+            // with a Request.
+            pdQuiet = false;
+            pdFrameRow(frameNo, at, f);
+            kprintf("DbyBattery: pd reset frame-type=%u at=%us\n", f.status & kPdRxFrameTypeMask, at);
+            pdHardResetRecover(s);
+            return;
+        }
+        if (f.bytes < 2u) {
+            pdQuiet = false;
+            kprintf("DbyBattery: pd short frame at=%us bytes=%u\n", at, f.bytes);
+            return;
+        }
+        const unsigned hdr =
+            static_cast<unsigned>(f.raw[0]) | (static_cast<unsigned>(f.raw[1]) << 8);
+        const unsigned n = (hdr >> kPdHdrCntShift) & kPdHdrCntMask;
+        const unsigned type = hdr & kPdHdrTypeMask;
+        if (n == 0u || type != kPdMsgTypeSourceCap) {
+            pdQuiet = false;
+            pdFrameRow(frameNo, at, f);
+            kprintf("DbyBattery: pd control type=%u hdr=0x%04x at=%us\n", type, hdr, at);
+            return;
+        }
+        // The window: decode, choose, send - and not one kprintf until the frame has left.
+        PdCaps c = {};
+        pdAnswerCaps(f, hdr, &c, s);
+        pdQuiet = false;
+        pdCapsRows(frameNo, at, f, hdr, c, s);
+        if (c.idx == 0u || c.src != 0) return;
+        pdHandshake(at, c.v, c.op, s);
+    }
+
+    // Accept first, PS_RDY second, each with its own 500 ms; a Reject, Wait or Not_Supported ends this
+    // attempt and sends nothing, because the answer to a refused Request is to wait for the source's next
+    // capabilities. The handshake is NOT a privileged state: a Source_Capabilities that arrives while the
+    // wait is running goes through pdAnswerCaps() exactly like every other frame, and a Request that goes
+    // out from it restarts the Accept clock - that is what "the same path" means here.
+    void pdHandshake(unsigned at, unsigned mv, unsigned op, Sample &s) {
+        // The values the PS_RDY row reports. They start as the Request this call is waiting on, and
+        // follow a re-negotiation: a caps answered from inside this loop replaces the Request, so the
+        // contract that PS_RDY confirms is that one, not the one this function was called with.
+        unsigned curMv = mv, curOp = op;
+        unsigned stage = 1, waited = 0, elapsedMs = 0, total = 0;
+        const unsigned totalCap = 4u * kPdHandshakePolls;   // ~2 s, so no frame stream can hold us
+        while (waited < kPdHandshakePolls && total < totalCap) {
+            ++total;
+            uint8_t a = 0;
+            const Why w = readByte(kPpidPdphy, kAdPdRxAcknowledge, &a, s);
+            if (w != kWhyOk) {
+                kprintf("DbyBattery: pd handshake read 0x4b why=%d stage=%u\n", static_cast<int>(w),
+                      stage);
+                return;
+            }
+            const unsigned sec = at + elapsedMs / 1000u;
+            if ((a & (1u << kPdRxBufferTokenBit)) != 0) {
+                PdFrame g;
+                pdQuiet = true;
+                pdTakeFrameFast(&g, s);
+                if (g.rc != 0) {
+                    pdQuiet = false;
+                    kprintf("DbyBattery: pd handshake take rc=%d stage=%u\n", g.rc, stage);
+                    return;
+                }
+                if ((g.status & kPdRxFrameTypeMask) != 0u) {
+                    pdQuiet = false;
+                    pdFrameRow(0, sec, g);
+                    kprintf("DbyBattery: pd reset frame-type=%u at=%us stage=%u\n",
+                          g.status & kPdRxFrameTypeMask, sec, stage);
+                    pdHardResetRecover(s);
+                    return;
+                }
+                if (g.bytes < 2u) {
+                    pdQuiet = false;
+                    kprintf("DbyBattery: pd short frame at=%us bytes=%u\n", sec, g.bytes);
+                    ++waited;
+                    elapsedMs += kPdHandshakeMs;
+                    continue;
+                }
+                const unsigned ghdr =
+                    static_cast<unsigned>(g.raw[0]) | (static_cast<unsigned>(g.raw[1]) << 8);
+                const unsigned gtype = ghdr & kPdHdrTypeMask;
+                const unsigned gcnt = (ghdr >> kPdHdrCntShift) & kPdHdrCntMask;
+                if (gcnt != 0u) {
+                    if (gtype != kPdMsgTypeSourceCap) {
+                        // A data message this sink has no business answering: only Source_Capabilities
+                        // may reach the negotiation, exactly as in pdHandleFrame(). Building an RDO out
+                        // of any other object would ask for a supply that is not on the table, which is
+                        // a Reject at best and a hard reset at worst - from inside the handshake that is
+                        // already trying to finish a contract.
+                        pdQuiet = false;
+                        pdFrameRow(0, sec, g);
+                        kprintf("DbyBattery: pd data type=%u at=%us stage=%u ignored\n", gtype, sec,
+                              stage);
+                        ++waited;
+                        elapsedMs += kPdHandshakeMs;
+                        continue;
+                    }
+                    // A Source_Capabilities while the wait is running - a re-negotiation, or the answer
+                    // to an earlier ask. Same path as any other caps: decode, choose, send, report. A
+                    // Request that goes out restarts the Accept clock; one that does not costs a poll.
+                    PdCaps c = {};
+                    pdAnswerCaps(g, ghdr, &c, s);
+                    pdQuiet = false;
+                    pdCapsRows(0, sec, g, ghdr, c, s);
+                    if (c.idx != 0u && c.src == 0) {
+                        stage = 1;
+                        waited = 0;
+                        curMv = c.v;
+                        curOp = c.op;
+                    } else {
+                        ++waited;
+                        elapsedMs += kPdHandshakeMs;
+                    }
+                    continue;
+                }
+                pdQuiet = false;
+                if (gtype == kPdMsgTypeAccept) {
+                    kprintf("DbyBattery: pd accept at=%us\n", sec);
+                    stage = 2;
+                    waited = 0;
+                    continue;
+                }
+                if (gtype == kPdMsgTypePsRdy) {
+                    kprintf("DbyBattery: pd ps-rdy at=%us contract=%umV/%umA\n", sec, curMv, curOp);
+                    pdContract = true;
+                    pdAwaitCaps = false;
+                    return;
+                }
+                if (gtype == kPdMsgTypeReject || gtype == kPdMsgTypeWait ||
+                    gtype == kPdMsgTypeNotSupported) {
+                    kprintf("DbyBattery: pd reject type=%u at=%us\n", gtype, sec);
+                    return;
+                }
+                kprintf("DbyBattery: pd control type=%u at=%us stage=%u\n", gtype, sec, stage);
+                ++waited;
+                elapsedMs += kPdHandshakeMs;
+                continue;
+            }
+            ++waited;
+            elapsedMs += kPdHandshakeMs;
+            if (waited < kPdHandshakePolls) IOSleep(kPdHandshakeMs);
+        }
+        kprintf("DbyBattery: pd handshake timeout stage=%u\n", stage);
+    }
+
+    // The one receive path: the hardware take (silent), then the frame (memory, then a Request, then the
+    // rows). Answers 1 when a frame was taken, 0 when the take itself failed. pdQuiet brackets all of it,
+    // so the two ladder diagnostics writeByte()/readByte() can print cannot land between the token and
+    // the Request that answers it.
+    int pdAnswerFrame(unsigned frameNo, unsigned at, PdFrame *f, Sample &s) {
+        pdQuiet = true;
+        const int rc = pdTakeFrameFast(f, s);
+        pdHandleFrame(frameNo, at, *f, s);
+        pdQuiet = false;
+        return rc == 0 ? 1 : 0;
+    }
+
+    // One token seen by the tail: take and answer it, or deliberately stand down.
+    //
+    // The stand-down exists because of the console, not because of the protocol. A take that fails on
+    // 0x48/0x4A/0x80 attempts the 0x4B release itself, but if THAT store fails too the token stays
+    // set, and the next poll - 10 ms later, 6000 times - would re-take the same frame and print the
+    // same row. The ring holds a few hundred lines, so a receiver that breaks mid-boot would erase the
+    // rows that explain why. Hence: a failed take buys 0.5 s of silence, a second buys 2 s, a third
+    // writes the receiver off for the rest of the window with one row saying so. The polls themselves
+    // keep running, so the port status and the summary row still describe what the block did.
+    void pdTailToken(unsigned at, unsigned *frames, Sample &s) {
+        if (pdTakeStuck) return;
+        if (pdTakeBackoff > 0u) { --pdTakeBackoff; return; }
+        PdFrame tf;
+        if (pdAnswerFrame(*frames + 1u, at, &tf, s) != 0) {
+            ++*frames;
+            pdTakeStrikes = 0;
+            return;
+        }
+        if (++pdTakeStrikes >= kPdTakeStrikes) {
+            pdTakeStuck = true;
+            kprintf("DbyBattery: pd rx stuck at=%us strikes=%u\n", at, pdTakeStrikes);
+            return;
+        }
+        pdTakeBackoff = kPdTakeBackoff[pdTakeStrikes - 1u];
     }
 
     // One byte of one USID-2 peripheral, and the reason it did not come back.
@@ -2003,7 +2754,7 @@ class DbyBattery : public IOPMPowerSource {
                 const bool changed = form != static_cast<int>(i);
                 form = static_cast<int>(i);
                 ++s.clean;
-                if (changed)
+                if (changed && !pdQuiet)
                     kprintf("DbyBattery: read opcode=%u sid=%u answered ppid=0x%x addr=0x%x\n",
                           kOpForms[i].opcode, static_cast<unsigned>(kOpForms[i].withSid), ppid,
                           static_cast<unsigned>(address));
@@ -2659,7 +3410,8 @@ public:
         // state above is quoted from this tablet's own kernel tree, and =1 still means this tier writes
         // nothing and maps no request channel. The one separate exception is the PD PHY gate below
         // (dby-pd, owner authorisation of 2026-11-30), which is not part of that tier and does not widen
-        // it: the vendor's open sequence, one Get_Source_Cap, and the receiver's answer.
+        // it: the vendor's open sequence, one Get_Source_Cap, the Request that answers the source's
+        // capabilities, and the receiver's answer.
         unsigned tier = 0;
         PE_parse_boot_argn("dby-battery", &tier, sizeof tier);
         iclWrite = tier >= 2;
