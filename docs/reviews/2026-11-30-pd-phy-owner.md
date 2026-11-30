@@ -344,3 +344,151 @@ exists (`9960c342c6c2068d885820bb36fec3af7887dbfd21689ae17311ad6aaf0bec6c`), but
 tablet in fastboot and this host cannot move it there without a manual key combination. The block's
 behaviour — whether `msgcfg`/`txctl`/`enctl` answer at all — is still unmeasured, and no PD contract was
 negotiated, requested or claimed.
+
+## What the vendor DT adds
+
+The section above quoted two nodes out of the owner's `dtbo.img`
+(`C:\Users\BangBang\Desktop\UniXNU-dby_w09-full-stock-restore\images\dtbo.img`, 25,165,824 B, sha256
+`ca515681ea8ecfc1d3ea48dfad8980b21afa351b7c9ec8e2939b28b363a185f0`). Reading the rest of that same
+file answers questions that were still open, and none of it needed the tablet: these are the bytes
+Huawei's ABL applies on the stock device, the container is Android DTBO v2 (magic `0xd7b7ab1e`) with
+9 entries, and every entry is a legal FDT (magic `0xd00dfeed`).
+
+### The nine entries are nine hardware versions of one model
+
+They are not nine copies of one tree: their `board-id`s span `0x2008` to `0x206e`, their `board_name`s
+run `DBY_W09_VA` through `DBY_W09_VH`, and each entry carries its own `hardware_version`. A merge has to
+treat them as variants of this tablet, not as redundancy.
+
+What does *not* vary is the charge path. The raw block of each of the three PD nodes —
+`qcom,usb-pdphy@1700`, `qcom,typec@1500` and `qcom,qpnp-smb5` — hashes to the same sha256 in all nine
+entries. The PD and charger configuration is therefore independent of the board variant, and no future
+reader has to condition a PD decision on `board-id`.
+
+### `qcom,usb-pdphy@1700`: all nine properties
+
+| Property | Value in the DTBO | What it is |
+| --- | --- | --- |
+| `compatible` | `"qcom,qpnp-pdphy"` | the older Qualcomm USB-PD ABI, not mainline tcpm |
+| `reg` | `<0x1700 0x100>` | the 0x100-byte window on USID-2 peripheral `0x17` |
+| `interrupts` | `<2 0x17 0x00..0x07 1>` | eight entries, one per PD-PHY interrupt |
+| `interrupt-names` | `sig-tx`, `sig-rx`, `msg-tx`, `msg-rx`, `msg-tx-failed`, `msg-tx-discarded`, `msg-rx-discarded`, `fr-swap` | the eight names above, in order |
+| `qcom,default-sink-caps` | `<0x1388 0x7d0 0x2328 0x5dc>` | 5000 mV / 2000 mA and 9000 mV / 1500 mA |
+| `vbus-supply` | `qcom,smb5-vbus` (`<0x08>`) | the SMB5 boost vote |
+| `vconn-supply` | `qcom,smb5-vconn` (`<0x09>`) | the SMB5 VCONN switch |
+| `vdd-pdphy-supply` | external label `pm8150_l2`, PM8150L LDO2; the overlay's own slot is `PHANDLE_NONE` (`0xffffffff`) | a reference that lives outside the overlay and is backfilled when it is applied |
+| `phandle` | `<0x19>` | the node's own handle |
+
+Two rows of that table decide the ceiling, and the first is an absence:
+
+- There is **no `qcom,default-src-caps`**. The node declares a sink table and nothing else, so this is a
+  sink-only design: the PHY is not meant to present source capabilities at all.
+- The sink table holds exactly two PDOs, 5 V / 2 A and 9 V / 1.5 A. There is **no PPS APDO and no
+  12 V, 15 V or 20 V fixed PDO**, so 13.5 W is everything the tablet's own tree can defend as a
+  fixed-PD contract, and a request above it has no in-device DT basis.
+
+### The charger node's own numbers (`qcom,qpnp-smb5`)
+
+| Property | Value | Reading |
+| --- | --- | --- |
+| `qcom,thermal-mitigation` | 10 steps, `0x5140c8` down to `0x7a120` | 5.325, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5 A |
+| `qcom,chg-term-current-ma` | `-178` | termination current, with the gauge's sign convention |
+| `qcom,charger-temp-max` | `0x320` | 80.0 °C |
+| `qcom,smb-temp-max` | `0x320` | 80.0 °C |
+| `qcom,sec-charger-config` | `1` | a secondary charger is present: SMB1390 |
+| `qcom,auto-recharge-soc` | `0x62` | 98 % |
+| `qcom,otg-cl-ua` | `0x16e360` | 1.5 A of OTG current limit |
+| `qcom,wd-bark-time-secs` | `0x10` | 16 s watchdog bark |
+| `qcom,sw-jeita-enable`, `qcom,fcc-stepping-enable`, `qcom,suspend-input-on-debug-batt` | bool | all three present |
+| `usb-thd-bc-12` | bool | present once in each of the nine entries |
+
+`usb-thd-bc-12` is the row that mattered most. Until this read it rested on a vendor source comment;
+it is now a property of this unit's own device tree, so the fact that APSD classification is disabled
+on this tablet is a board fact rather than an upstream inference.
+
+The absent properties are as load-bearing as the present ones, because a reader who assumes them
+would calibrate against registers this charger does not have: there is **no `qcom,usb-icl-ua`, no
+`qcom,fcc-max-ua`, no `qcom,fv-max-uv`, no `qcom,step-charging-enable`, no `qcom,hvdcp-*`, no
+`qcom,float-option` and no `qcom,weak-charger`**. Input current, fast-charge current and float voltage
+are runtime policy on this tablet, not device-tree constants.
+
+### `qcom,typec@1500`
+
+`reg = <0x1500 0x100>`, on USID-2 peripheral `0x15`, with eight interrupts `<2 0x15 0x00>` through
+`<2 0x15 0x07>` whose trigger types mix `1` and `3`. The names include
+`typec-or-rid-detect-change`, `typec-cc-state-change`, `typec-vconn-oc`, `typec-vbus-change`,
+`typec-attach-detach`, `typec-legacy-cable-detect` and `typec-try-snk-src-detect`.
+
+The node carries **no `compatible`**, and none of `typec-power-opmode`, `typec-polarity` or any
+`qcom,typec-*` property — those words occur only inside `interrupt-names`. So this is a bare register
+and interrupt declaration: role, polarity, power-opmode and try-sink-source policy are all left to a
+driver that does not exist in this image, and a future component that needs one has to own the
+decision and cite its source.
+
+## What was ruled out: the VADC
+
+The PD plan keeps listing `mid_voltage`, `usb_in_current`, `sbux_res`, `vph_voltage` and `chg_temp` as
+if they were free telemetry beside the SPMI arbiter reads. They are not, and the reason is written in
+the same device tree and in the driver that reads it. Recorded here so the next round does not
+re-derive it with a probe.
+
+`qcom,qpnp-smb5` binds all five:
+
+```
+io-channels      = <3 0x1e>, <3 0x07>, <3 0x99>, <3 0x83>, <3 0x09>
+io-channel-names = "mid_voltage", "usb_in_current", "sbux_res", "vph_voltage", "chg_temp"
+```
+
+Every one of them points at `vadc@3100`: `compatible = "qcom,spmi-adc5"`, USID-2 peripheral `0x31`,
+base `0x3100`, PPID `0x231`. The second `0x3700` segment of the same entry is the CAL region. The five
+channels decode as:
+
+| name | channel | ADC5 channel |
+| --- | --- | --- |
+| `mid_voltage` | `0x1e` | `ADC5_MID_CHG_DIV6` |
+| `usb_in_current` | `0x07` | `ADC5_USB_IN_I` |
+| `sbux_res` | `0x99` | `ADC5_SBUx` |
+| `vph_voltage` | `0x83` | `ADC5_VPH_PWR` |
+| `chg_temp` | `0x09` | `ADC5_CHG_TEMP` |
+
+The blocker is not the SPMI transaction, which the battery producer already performs; it is that
+**ADC5 has no free-run mode**. A conversion has to be requested: write `CONV_REQ 0x47` bit 7, and CAF's
+own path first writes `0x42`, `0x43`, `0x44`, `0x45` and `0x46 = 0x80`, then polls `STATUS1 0x08` until
+`(v & 3) == 1`, then reads `DATA0`/`DATA1` at `0x50`/`0x51`. Those are PMIC configuration registers. So
+the VADC cannot join a read-only telemetry tier: using it widens the write set to `0x42`–`0x47`, and
+that is still a configuration write on the PMIC, owing the same approval as any other charger write.
+
+There is no read-only equivalent either, and each candidate was checked rather than waved away:
+
+- `ICL_MAX_STATUS` and `AICL_ICL_STATUS` carry the current limit (raw × 50 mA), not a measured current.
+- `POWER_PATH_STATUS` and `USBIN_PLUGIN` carry presence only, with no VBUS number.
+- Temperature in that window is the too-cold/too-hot threshold bits of `BATTERY_CHARGER_STATUS_7`; the
+  numeric value lives in the fuel gauge's SRAM behind a write handshake.
+- VPH has no register there at all.
+
+`sbux_res` is the trap in the list, because its name reads like Type-C. It is bound to the `chg_sbux`
+voltage channel, and `smblib_rsbux_low()` writes `TYPE_C_SBU_CFG_REG` to select the SBU1 or SBU2 current
+source before it measures, so what it reports is the low resistance on **SBU1/SBU2 — not a CC
+resistance**. It can neither replace the APSD classification that `usb-thd-bc-12` turns off (SDP, CDP,
+DCP) nor identify a PD source. The second source of port type this record keeps asking for is
+therefore still missing: the device tree names no policy, the node's own property disables the
+classification that would have provided it, and the one channel that looked like a substitute measures
+a different pair of pins.
+
+Sources, all public: the DTBO above (path and hash in this section); `vadc@3100`, the five ADC5 channel
+names and the conversion sequence in
+[qcom-spmi-adc5.c](https://git.codelinaro.org/clo/la/kernel/msm-4.19/-/raw/LA.UM.9.12.c25/drivers/iio/adc/qcom-spmi-adc5.c),
+those channel names being the ones the mainline binding
+[qcom,spmi-vadc.yaml](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/Documentation/devicetree/bindings/iio/adc/qcom,spmi-vadc.yaml)
+documents; the `io-channels` map, the status and limit registers and `smblib_rsbux_low()` in
+[qpnp-smb5.c](https://git.codelinaro.org/clo/la/kernel/msm-4.19/-/raw/LA.UM.9.12.c25/drivers/power/supply/qcom/qpnp-smb5.c)
+and
+[smb5-lib.c](https://git.codelinaro.org/clo/la/kernel/msm-4.19/-/raw/LA.UM.9.12.c25/drivers/power/supply/qcom/smb5-lib.c)
+at the same LA.UM.9.12.c25 tag that carries `qpnp-pdphy.c`; the PD-PHY and Type-C node contents in
+[pm8150b.dtsi](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/arch/arm64/boot/dts/qcom/pm8150b.dtsi)
+for the structural comparison this document already draws.
+
+None of this was measured on the tablet, and it claims nothing about behaviour: it is a reading of the
+stock image and of the drivers that consume the same declarations. What it buys is that two future
+rounds are pre-answered — a plan needing the ADC must budget a configuration write at `0x42`–`0x47`,
+and a plan needing port type must find a source outside this device tree.
