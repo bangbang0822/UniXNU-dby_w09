@@ -910,3 +910,135 @@ Because the CDC is the only live channel this board has, that loss decides where
 Sources: [fastboot/usb_windows.cpp](https://android.googlesource.com/platform/system/core/+/refs/heads/main/fastboot/usb_windows.cpp)
 and the [system error codes 0-499](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-)
 table that gives `ERROR_GEN_FAILURE` its text.
+
+## G. The transmit round: what `79834d6` does, and the record it contradicted
+
+This section is appended to a document written against `38fcdfd`; the preamble's "changes no code" applies to
+sections A-F. What follows was written the same evening, after `79834d6` landed and an independent review of it
+returned, and it describes code rather than a measurement - no image carrying the transmit stage had been flashed
+when it was written.
+
+### G1. The mechanism, and the complete write set
+
+`package/DbyBattery.cpp`'s `pdphyGetSourceCap()` runs three stages under `dby-pd=1`, after `pdphyListen()` has
+opened the block in `pd_phy_open()`'s order:
+
+- **Stage A** re-reads the three preconditions this file is about to rely on - `MSG_CONFIG 0x40`,
+  `EN_CONTROL 0x46`, `FRAME_FILTER 0x4C` - stores only what disagrees with the masked value, reads each one back,
+  and takes any frame that was already latched on `0x4B` before the stage (`rx-resid`).
+- **Stage B** stores the frame: header `0x60 = 0x47` (type 7 in bits 4:0, revision 1 in bits 7:6), header
+  `0x61 = (msgid << 1) & 0x0e`, `TX_SIZE 0x42 = 0x01`, then `TX_CONTROL 0x44 = 0x00`, a 3 ms settle, and
+  `0x44 = 0x61` (SEND_MSG bit 0, frame type 0 in bits 3:2, retry 3 in bits 7:5). It then polls `0x4B` 50 times at
+  10 ms for an answer, and repeats at most `kPdTxAttempts = 3` times with message ids 0, 1 and 2.
+- **Stage C** listens ten more seconds and prints an unprompted re-send on its own `rx-late` row.
+
+The write set is closed and is worth stating as a set, because the previous record said it was empty:
+
+| byte | what `dby-pd=1` may do to it |
+| --- | --- |
+| `0x40` MSG_CONFIG | read-modify-write of bits 3:0 only, and only when those bits are not already `0b0001` |
+| `0x42` TX_SIZE | write `0x01` |
+| `0x44` TX_CONTROL | write `0x00`, then `0x61` |
+| `0x46` EN_CONTROL | two stores, CONTROL_ENABLE cleared then set, each read back |
+| `0x4B` RX_ACKNOWLEDGE | write `0x00` only |
+| `0x4C` FRAME_FILTER | write `0x21` |
+| `0x60`, `0x61` TX header | the two header bytes of that frame |
+
+Reads stay bounded at `0x80 + 29 = 0x9d`. `0x62` - the byte after the two header bytes, and the first data-object
+byte - is never written, which is the same statement as "this file builds no data object". Nothing follows the
+frame: no Request, no Soft_Reset, no Hard_Reset, so VBUS stays on whatever contract the source already had.
+
+### G2. What the independent review said, and what this round does about it
+
+The review found **0 P0 and 0 P1 in the code** and still judged the change **FAIL**, on one ground: this
+repository's record contradicted the code. `porting.toml`'s power area said *"TX_SIZE 0x42, TX_CONTROL 0x44 and
+TX_BUFFER_HDR 0x60/0x62 are never written, so no PD message can leave this port"*, and `board.toml`'s `dby-pd=1`
+comment said the same thing, while the commit it was describing had been storing exactly those registers. A reader
+of the record would have concluded the gate could not transmit.
+
+Four smaller defects were listed beside it, all P2/P3, and all four are fixed in the same round as this section:
+
+1. `pdTakeFrame()`'s `taken` byte count was discarded at both call sites - an unused-variable risk that also threw
+   away the one number that says whether a FIFO read stopped early. The `rx` and `rx-late` rows now carry
+   `bytes=%u` beside `size=%d`.
+2. The header comment and this document's own prose said the gate sends *exactly ONE* frame. The code sends up to
+   three identical control frames (message ids 0/1/2), each with the PHY's own retry-3, and then nothing. Both
+   places now say that.
+3. The 30-byte FIFO bound and the 64-byte hex buffer were tied together by a comment. They are now tied by a
+   `static_assert(kPdMaxRxBytes * 2u + 1u <= 64u, ...)`, so an edit that outgrows the buffer fails to compile.
+4. The cost was described as "the first sample about 15 s later". It is not that narrow; see G5.
+
+The record itself is corrected in place rather than annotated: `porting.toml`'s boundary sentence now lists the
+write set above, `board.toml`'s comment describes what the gate does, and the two other areas that own
+`board.toml` record that the file changed by comment only.
+
+### G3. The new `no-answer` observation, and the assumption it exists to test
+
+The stage B poll reads one byte, `0x4B`, and treats RX_BUFFER_TOKEN as "a frame is latched". One assumption was
+never tested and would make every silent result a lie: **reading `0x4B` may itself consume the token it reports.**
+If it does, the poll consumes the answer on its first read and then reads 0 for the rest of the window, so an
+answered frame and a silent source produce the same row.
+
+The poll loop was deliberately **not** changed - adding a second byte per poll would have added an unmeasured side
+effect to every poll instead of one observation after the last one. Instead:
+
+- `pdWaitToken()` still reads only `0x4B`, and hands its caller the last value that byte actually returned.
+- On the single path where every frame was stored and no token ever appeared (`rc == 0 && sent == 0`), **after all
+  polling has stopped**, `pdphyGetSourceCap()` reads `RX_STATUS 0x4A` exactly once and prints:
+
+  `DbyBattery: pdphy tx no-answer attempts=3 ack=0x00 status=0x00`
+
+How to read it:
+
+| row | meaning |
+| --- | --- |
+| `status` non-zero, `ack=0x00` | the block had latched something and the `0x4B` read consumed it - the poll is the defect, not the source |
+| `status=0x00`, `ack=0x00` | nothing arrived; this is a real negative about the source or the CC path |
+| `status=0xff` | the single `0x4A` read failed; the `read 0x4a why=` row immediately before it names the reason |
+
+`0xff` is "this byte was never read" and is never printed as if it were a register value. The observation is one
+transaction on one path, so it costs nothing on a boot that answers.
+
+### G4. What only the tablet can decide - nine questions
+
+Each of these changes how a row is read, and none of them can be settled on this host:
+
+1. **`TX_SIZE 0x42 = 0x01`.** Is the size field count-minus-one, so that `0x01` means two header bytes and no data
+   object? If it is a plain count, the value should be `0x02`; both send a control frame, so no row would show
+   which encoding the block wanted.
+2. **Header `0x60`, `0x61` as two single-byte stores.** Mainline writes the same two bytes as one 2-byte burst and
+   this file does not. Is a byte-addressed FIFO header equivalent, or does the header only assemble on a burst? If
+   it does not, the wrong message type goes on the wire while both stores still returned DONE.
+3. **Does reading `0x4B` consume the token?** This is the assumption G3 exists to test, not one this round settled.
+4. **Bits 3:0 of `0x40`.** Revision in bits 1:0, power role in bit 2, data role in bit 3 is the vendor and upstream
+   decoding. On this unit only `msgcfg=0x01` reading as "PD 2.0 sink" is measured - consistent with that decoding,
+   which does not establish it.
+5. **The retry field in `0x44`.** Is retry really bits 7:5, and does 3 mean three retries after the first
+   transmission? The bit order is quoted, never varied.
+6. **`RX_SIZE 0x48`.** Count-minus-one or count? Taken as count-minus-one every row prints the two header bytes of a
+   control message; taken as a count, every row prints one byte too few.
+7. **Can the frame provoke the peer?** Whether an unexpected sink-side Get_Source_Cap can push the source into a
+   Hard Reset is unknown here, and no row in this file would distinguish it - the only trace would be the source
+   re-attaching, which is what the ten-second tail is for.
+8. **Did the frame leave the PHY at all?** No transmit register is read back; `sent` says the frame was *stored*,
+   and the store's verdict is the arbiter's DONE. A silent row still cannot separate "never transmitted" from
+   "transmitted and ignored", which is why question 3 is asked first.
+9. **Does a source answer a sink-initiated Get_Source_Cap, and with what?** This is the contract question the whole
+   round is for: no Source_Capabilities, RDO, Accept or PS_RDY from this board has been observed, and the answer's
+   contents would be the first live capability table to compare against the DT's declared 5 V/2 A and 9 V/1.5 A.
+
+### G5. Where the 15 s is actually spent
+
+The cost is not "the first sample is late", which is how the previous wording read. The chain is synchronous all
+the way into kernel configuration:
+
+`sheng_battery_probe()` (`package/BatteryProbe.cpp:40`) is called by `native_legacy_display_late_probe()`
+(`package/LegacyDisplayProbe.cpp:940`), and `bsd_init.c:1314-1315` calls that function **inside `bsd_autoconf()`**.
+Nothing in the two one-shots yields to the boot: `pdphyListen()` sleeps up to `32 * 100 ms = 3.2 s`,
+`pdphyGetSourceCap()` adds up to `3 * (500 ms + 20 ms) ~= 1.5 s` of frame attempts and `100 * 100 ms = 10 s` of tail.
+
+So on a boot that passes both gates - and `board.toml` passes `dby-battery=2` and `dby-pd=1` - roughly **15 s of
+wall clock land inside `bsd_autoconf()`**, before the kernel finishes configuring itself, and boot and userland
+startup both move about 15 s later. It is not reported anywhere: nothing times out, nothing fails, and the only
+symptom is a tablet that takes longer to reach the desktop. That is the price of the evidence, it is paid once per
+boot, and it is why the observation in G3 is worth having on the very first boot that carries the gate.

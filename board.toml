@@ -862,14 +862,27 @@ kernel_args = [
   # 32 MiB 竞技场、清 cache，再走 BHI：地址/大小/清中断向量/叩门铃，然后轮询 EE 是否离开 PBL。
   # 这是第一次把设备自带固件真正交给硬件；只读卷、只写 BHI 寄存器。
   "dby-pcie=10",
-  # 2026-11-30 dby-pd=1（9 字节）：PD PHY「使能 + 监听」的唯一开关。这是 owner 在 2026-11-30 授权的
-  # PD PHY 写集合扩展（docs/reviews/2026-11-30-pd-phy-owner.md），reader 是 package/DbyBattery.cpp 的
-  # pdphyListen()：startService() 用 PE_parse_boot_argn 解析 dby-pd，缺省 0 = 完全不碰 0x1700 窗口。
-  # 授权范围：写 EN_CONTROL 0x46 两次（先按当前值清 bit0，再置 bit0，每次写完都读回确认）；读 FRAME_FILTER
-  # 0x4C 原值后写一次 0x21（EN_SOP|EN_HARD_RESET，厂商 sink open 的值）并读回确认；写 RX_ACKNOWLEDGE 0x4B
-  # 一次且只写 0（把接收缓冲交还硬件）；然后只轮询 0x4B 至多 32 次 × 100 ms，记首轮读到 token 的轮次。
-  # 本参数只使能并监听，不发任何 PD 报文：TX_SIZE 0x42 / TX_CONTROL 0x44 / TX_BUFFER_HDR 0x60,0x62 一个
-  # 都不写，RX buffer 0x80 不读，MSG_CONFIG 0x40 不改（本机已是 PD2.0 sink，msgcfg=0x01）。
+  # 2026-11-30 dby-pd=1（9 字节）：PD PHY 这条路的唯一开关。2026-11-30 owner 先授权「使能 + 监听」，同一天
+  # 把授权扩到 PD PHY 的发送路径（docs/reviews/2026-11-30-pd-phy-owner.md），所以下面这份写集合是完整清单，
+  # 不是意图描述；reader 是 package/DbyBattery.cpp 的 pdphyListen() 与 pdphyGetSourceCap()，
+  # startService() 用 PE_parse_boot_argn 解析 dby-pd，缺省 0 = 完全不碰 0x1700 窗口。
+  # 完整写集合（0x1700 窗口内，读到 0x80+29 = 0x9d 为止）：EN_CONTROL 0x46 两次（按当前值先清 bit0 再置
+  # bit0，每次写完读回确认）；FRAME_FILTER 0x4C 先读原值再写一次 0x21（EN_SOP|EN_HARD_RESET，厂商 sink open
+  # 的值）并读回确认；RX_ACKNOWLEDGE 0x4B 只写 0（把接收缓冲交还硬件）；MSG_CONFIG 0x40 仅在 bits3:0 ≠ 0b0001
+  # 时只改 bits3:0（其余位保留，本机已是 PD2.0 sink，msgcfg=0x01）；发送路径写 TX_BUFFER_HDR 0x60/0x61（报文头
+  # 两个字节）、TX_SIZE 0x42 = 0x01、TX_CONTROL 0x44 两个值（先 0x00 让发送器静默，3 ms 后再写 0x61 =
+  # SOP/SEND_MSG/retry-3）。0x62（报文头之后的第一个 data object 字节）始终不写，也就是这条路径不发任何 data
+  # object：发的是同一条 Get_Source_Cap 控制报文，最多 3 帧（msgid 0/1/2），每帧由 PHY 自带 retry-3，之后不再
+  # 发任何报文，也没有 Request / Soft_Reset / Hard_Reset，所以充电契约不会被这条参数改变。
+  # 接收侧：监听窗 32 × 100 ms 只轮询 0x4B，有 token 才读 RX_SIZE 0x48 / RX_STATUS 0x4A / RX_BUFFER
+  # 0x80..0x9d 并写 0x4B = 0 交还；每帧另有 50 × 10 ms 的应答窗，发送阶段之后还有 100 × 100 ms 的被动尾窗。
+  # 另在「三帧都发出但一个 token 都没等到」这条路径上、所有轮询结束之后只读一次 0x4A，与最后一次 0x4B 值一起
+  # 打成 pdphy tx no-answer 行：status 非 0 说明对端其实回了、是读 0x4B 把 token 吃掉；两个都是 0 才是真没回。
+  # 这个假设（读 0x4B 是否消耗 token）本轮仍未证，该行就是为区分它而加的。
+  # 代价：这条参数让 boot 与 userland 起动整体后移约 15 s（3.2 s 监听 + ≤1.5 s 发送尝试 + 10 s 被动尾窗），
+  # 因为两个 one-shot 跑在 sheng_battery_probe() 的调用线程上，而 native_legacy_display_late_probe()
+  # 是被 bsd_init.c:1314-1315 在 bsd_autoconf() 内同步调用的（package/LegacyDisplayProbe.cpp:940），
+  # 这 15 s 落在 bsd_autoconf 里，不是只让本服务的首个 sample 变晚。
   # 字节账：加这条前 54 项拼接 955 字节，加完 55 项 964 字节，离 payload.py:35 的 1000 字节硬门余 36。
   "dby-pd=1",
   # Boot arguments that are deliberately NOT passed, so a later reader does not add them back blindly.
