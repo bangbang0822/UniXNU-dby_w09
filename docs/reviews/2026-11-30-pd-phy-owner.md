@@ -1316,11 +1316,12 @@ unchanged: `{0x40 through pdShape()'s masked read-modify-write, 0x42, 0x44, 0x46
 
 The first round failed on the P0 of I2 (stage B did not answer) and on one P1 (the 1700 ms blind sleep
 would amplify a reset into a loop). The second round, against the corrected tree, returned
-PASS-WITH-MINOR: all six must-fix items were confirmed closed and it raised no P0. The P1/P2/P3 it added -
-the handshake having to type-check a data message before treating it as capabilities, the take-failure
-flood, and the pokes still going out after a contract - were fixed in the third revision, and the third
-revision is the tree this commit carries. The PASS-WITH-MINOR verdict predates those three edits; what
-covers the final bytes is the compile and the write-set audit of I6, not a third protocol review.
+PASS-WITH-MINOR: all six must-fix items were confirmed closed and it raised no P0. The P1/P2/P3 it added
+were then fixed in a third revision, which is the tree this commit carries: the handshake type-checks a
+data message before treating it as capabilities, a failed take releases 0x4B and backs off instead of
+re-reporting the same frame, and a contract stops the pokes. The PASS-WITH-MINOR verdict predates those
+three edits; what covers the final bytes is the compile and the write-set audit of I6, not a third
+protocol review.
 
 ### I6. What was checked without the tablet
 
@@ -1335,7 +1336,8 @@ lines.
 Write set: every `writeByte()`/`maskedWrite()` call that addresses the PD PHY covers exactly
 `{0x40 (only through pdShape()'s masked read-modify-write), 0x42 (0x01 and 0x05), 0x44 (0x00 and 0x61),
 0x46, 0x4B (0x00 only), 0x4C (0x21), 0x60, 0x61, 0x62..0x65}`. `0x11`, `0x14`, `0x15` and `0x16` are
-written nowhere, and no register outside the 0x40..0x9d span is touched by the gate.
+written nowhere; the interrupt pair `0x10`/`0x18` is the only address outside `0x40..0x9d` this path reads,
+and it is never written.
 
 Image: the kernel-then-payload entry published `payload_sha256`
 `7948ee64931cfbab38ebe2bf3812129509267fc3165771b5427d0c09d639f7ba` for a 218,103,808-byte
