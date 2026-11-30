@@ -463,6 +463,7 @@ constexpr uint8_t kPdTxControlSend = static_cast<uint8_t>((3u << 5) | 0x01u);
 // Message types in play: control GoodCRC 1, Accept 3, Reject 4, PS_RDY 6, Get_Source_Cap 7, Wait 12,
 // Soft_Reset 13, Not_Supported 16; data Source_Capabilities 1, Request 2.
 constexpr uint8_t kPdMsgTypeSourceCap = 1u, kPdMsgTypeRequest = 2u;
+constexpr uint8_t kPdMsgTypeGoodCrc = 1u;
 constexpr uint8_t kPdMsgTypeAccept = 3u, kPdMsgTypeReject = 4u, kPdMsgTypePsRdy = 6u;
 constexpr uint8_t kPdMsgTypeWait = 12u, kPdMsgTypeNotSupported = 16u;
 // The header's own field positions (pd.h's PD_HEADER_*): object count in bits 14:12, message id in
@@ -525,6 +526,16 @@ constexpr unsigned kPdQuietAskMs = 2000u;
 // receiver must not be able to fill it: three failure rows and one "rx stuck" row is the ceiling.
 constexpr unsigned kPdTakeStrikes = 3u;
 constexpr unsigned kPdTakeBackoff[2] = {50u, 200u};
+// The write-off itself is bounded: after this many polls the tail forces one more take. A retry that
+// succeeds clears the ladder, one that fails buys another window of silence - so a receiver that
+// breaks once cannot deafen the probe for the rest of the boot.
+constexpr unsigned kPdTakeStuckPolls = 200u;
+// How many rows the receive ladder may print in a boot, ALL KINDS TOGETHER: take failed, rx stuck, rx
+// recovered and duplicate. The stand-down bounds one episode; this bounds the whole 60 s window, and it
+// has to cover the recovery rows too - "fail, recover, fail, recover" would otherwise be two rows per
+// cycle, about 127 in a window, which is exactly the flooding it exists to prevent. Six budgeted rows
+// plus one "capped" notice is the ceiling.
+constexpr unsigned kPdTakeRows = 6u;
 // RX_STATUS bits 2:0 carry the received frame's TYPE (qcom_pmic_typec_pdphy.c:30,
 // `#define RX_FRAME_TYPE (BIT(0) | BIT(1) | BIT(2))`): 0 is SOP, i.e. an ordinary PD message with a
 // header to parse, and anything else is a Hard Reset or a cable reset, which has no such header.
@@ -910,8 +921,10 @@ class DbyBattery : public IOPMPowerSource {
     bool pdListen = false, pdWatched = false, pdTxRan = false;
     // The message id the NEXT frame out of 0x60 carries, and the only piece of transmit state that
     // outlives one call. The spec requires every frame's id to differ from the previous frame's (a
-    // receiver drops the repeat as a retransmission), so pdNextMsgId() is the single writer of this
-    // byte: Get_Source_Cap, the tail's repeats and the Request all take their id from it in order.
+    // receiver drops the repeat as a retransmission), so pdNextMsgId() is the single SOURCE of ids:
+    // Get_Source_Cap, the tail's repeats and the Request all take theirs from it in order, and
+    // pdSendFrame()/pdSendRequest() record the id the block actually took (a store that fails half way
+    // leaves the counter where it was, so it can never hand out an id twice).
     unsigned pdLastMsgId = 0;
     // True once a PS_RDY has answered this sink's Request. It stops the tail's Get_Source_Cap repeats
     // - a contract that exists does not need its capabilities asked for again - while every frame the
@@ -933,15 +946,34 @@ class DbyBattery : public IOPMPowerSource {
     // reset and waits tSenderResponse for the Request; asking first, or sleeping through that
     // announcement, is how a recovery turns one reset into a loop.
     bool pdAwaitCaps = false;
-    // The take-failure ladder. A take that fails leaves its token set unless the release lands too, so
-    // a receiver that will not answer would otherwise be re-taken - and re-reported - on every single
-    // poll. `pdTakeStrikes` counts consecutive failures, `pdTakeBackoff` is how many polls the tail
-    // stands down for before trying again, and `pdTakeStuck` writes the receiver off for the rest of
-    // the window. Three "take failed" rows plus one "rx stuck" row are the most one stuck receiver can
-    // produce; see pdTailToken() and kPdTakeBackoff.
-    unsigned pdTakeStrikes = 0;
+    // The take-failure ladder, counted in POLLS and not in token events. pdTakeBackoff is how many
+    // 10 ms polls the tail stands down for; the loop itself decrements it on every poll, so a counter
+    // can never sit frozen waiting for a token that has already been released. A stand-down is armed
+    // ONLY when the failed take could not release the buffer (PdFrame::rel != 0): while that token is
+    // still set no new frame can be latched anyway, and when the release did land the very next frame
+    // has to be taken on the next poll - it may be the only Source_Capabilities the boot ever gets.
     unsigned pdTakeBackoff = 0;
+    unsigned pdTakeStrikes = 0;
+    // The receiver is written off only until the stand-down expires. A write-off that never ended
+    // would make one broken take deafen the probe for the rest of the boot - including the hard-reset
+    // recovery, which can only be reached through a take.
     bool pdTakeStuck = false;
+    // A forced retry after a write-off does not print its own failure: the episode already has its
+    // rows, and the whole point of the ladder is that a broken receiver cannot fill the ring.
+    bool pdRetrySilent = false;
+    // ONE budget for every row the receive ladder can print - "take failed", "rx stuck", "rx
+    // recovered", "duplicate" - so a receiver that flaps cannot spend the ring on two kinds of row
+    // instead of one. kPdTakeRows rows plus the one "capped" notice is the whole of it: seven lines,
+    // whatever the window length and whatever the failure pattern.
+    unsigned pdTakeRows = 0;
+    bool pdTakeRowsCapped = false;
+    // The MessageID of the last message received on SOP, -1 before the first one. PD numbers each
+    // port's OWN transmissions and increments only after a send succeeds, so a repeat of the last id
+    // received is a retransmission the spec says to discard. This is the ONLY id rule that governs a
+    // frame we RECEIVE: a response carries the SOURCE's next id, never the id of the Request it
+    // answers, and checking equality against our Request was the defect this field replaces. GoodCRC is
+    // exempt: its id is the id of OUR frame that it acknowledges, not the source's own counter.
+    int pdRxLastId = -1;
     // Per-APID write owner, from the ownership table census() already reads: 0xff when the table did
     // not answer. spmi-pmic-arb.c will not issue a write on a channel this EE does not own (:1007-
     // 1011) and neither will this file.
@@ -1851,6 +1883,11 @@ class DbyBattery : public IOPMPowerSource {
         int tailWhy = static_cast<int>(kWhyOk);
         for (unsigned poll = 0; poll < kPdTailPolls; ++poll) {
             const unsigned at = (poll * kPdTailMs) / 1000u;   // whole seconds since the window opened
+            // The stand-down is counted HERE, once per 10 ms poll, and nowhere else. Counting it per
+            // token instead would leave it frozen the moment a failed take released the token, and the
+            // next frame - possibly the only Source_Capabilities in the boot - would wait out 0.5-2 s
+            // before anyone read it, which is far past tSenderResponse.
+            if (pdTakeBackoff > 0u) --pdTakeBackoff;
             // Every 800 polls = 8 s, the same control frame goes out again with the next message id.
             // Nothing new is written: pdSendFrame() is stage B's sender, byte for byte. Once a contract
             // is up the repeats stop - there is nothing left to ask a source whose capabilities this
@@ -1877,6 +1914,12 @@ class DbyBattery : public IOPMPowerSource {
                     // GoodCRC is taken with the buffer still hot and pdAnswerFrame() then runs the whole
                     // Request/Accept/PS_RDY exchange from it.
                     for (unsigned ask = 0; ask < kPdHandshakePolls && !pdContract; ++ask) {
+                        // NO stand-down decrement here. These iterations are not 10 ms apart: after a
+                        // token there is no sleep at all, so fifty fast 0x4B reads would eat a 0.5 s
+                        // stand-down in microseconds and break "the back-off is measured in 10 ms
+                        // polls". Only the outer loop decrements it, and it is bounded either way:
+                        // while `rel != 0` the buffer is software-owned and no new frame can be
+                        // latched, so a stand-down that runs a little long costs no frame.
                         uint8_t askAck = 0;
                         const Why aw2 = readByte(kPpidPdphy, kAdPdRxAcknowledge, &askAck, s);
                         ++tailPolls;
@@ -2396,6 +2439,10 @@ class DbyBattery : public IOPMPowerSource {
         pdAwaitCaps = true;
         pdQuietMs = 0u;
         pdLastMsgId = (pdLastMsgId + 1u) & kPdHdrIdMask;
+        // A hard reset restarts the source's own MessageID counter, so the id of the first frame after
+        // it can legitimately repeat the last one this sink saw before it. Forgetting the history here
+        // is what keeps the duplicate rule from eating that first Source_Capabilities.
+        pdRxLastId = -1;
         IOSleep(kPdHardResetGuardMs);
     }
 
@@ -2524,6 +2571,39 @@ class DbyBattery : public IOPMPowerSource {
         pdTxLatchRow(s);
     }
 
+    // True while the ladder's shared row budget has room. When it does not, the first refused row
+    // prints the one "capped" notice and every later one is silent - silence only, never a slower
+    // take, because the budget exists to protect the ring and not to change the timing.
+    bool pdTakeRowAllowed() {
+        if (pdTakeRows < kPdTakeRows) { ++pdTakeRows; return true; }
+        if (!pdTakeRowsCapped) {
+            pdTakeRowsCapped = true;
+            kprintf("DbyBattery: pd take rows capped; later ones are silent\n");
+        }
+        return false;
+    }
+
+    // Applies the only MessageID rule that governs a frame we RECEIVE: if it repeats the id of the last
+    // message received on SOP it is a retransmission, and the spec says to discard it. Returns true when
+    // the caller must drop the frame; otherwise records the id.
+    //
+    // There is deliberately NO comparison against the id of this sink's Request. Each port numbers its
+    // OWN transmissions (tcpm: port->message_id, incremented only after a send completes; ChromiumEC:
+    // pd[port].msg_id, inc_id() on transmit success), so a source's Accept or PS_RDY carries the next
+    // number of the SOURCE's counter, never the id of the Request that prompted it. The only place an id
+    // is echoed and checked is GoodCRC, which answers one of OUR frames with that frame's id - and
+    // GoodCRC is exempt here, because its id belongs to our counter and would otherwise collide with
+    // the source's.
+    bool pdDuplicateRx(unsigned id, unsigned type, unsigned at, Sample &s) {
+        if (pdRxLastId >= 0 && id == static_cast<unsigned>(pdRxLastId)) {
+            if (pdTakeRowAllowed())
+                kprintf("DbyBattery: pd duplicate id=%u type=%u at=%us\n", id, type, at);
+            return true;
+        }
+        pdRxLastId = static_cast<int>(id);
+        return false;
+    }
+
     // The frame, once it is on the stack. `frameNo` is the tail's counter (0 for a frame taken before the
     // window opened) and `at` is the whole seconds since the window opened; both only reach rows that
     // print after the Request. pdQuiet is set by the caller and is cleared here the moment the window is
@@ -2532,9 +2612,11 @@ class DbyBattery : public IOPMPowerSource {
         if (f.rc != 0) {
             pdQuiet = false;
             // `rel` is the best-effort 0x4B release the failed take attempted (pdTakeFrameFast), so a
-            // row that says "the take failed" also says whether the buffer went back. A rel that is not
-            // 0 is the case pdTailToken() stands down for: the token is still set.
-            kprintf("DbyBattery: pd tail take failed at=%us rc=%d rel=%d\n", at, f.rc, f.rel);
+            // row that says "the take failed" also says whether the buffer went back. A forced retry
+            // after a write-off stays silent (pdRetrySilent), and the shared budget keeps a receiver
+            // that fails on every frame from writing one row per frame.
+            if (!pdRetrySilent && pdTakeRowAllowed())
+                kprintf("DbyBattery: pd tail take failed at=%us rc=%d rel=%d\n", at, f.rc, f.rel);
             return;
         }
         pdQuietMs = 0u;    // any frame, of any kind, restarts the post-reset wait
@@ -2558,6 +2640,17 @@ class DbyBattery : public IOPMPowerSource {
             static_cast<unsigned>(f.raw[0]) | (static_cast<unsigned>(f.raw[1]) << 8);
         const unsigned n = (hdr >> kPdHdrCntShift) & kPdHdrCntMask;
         const unsigned type = hdr & kPdHdrTypeMask;
+        // The id rule, before anything acts on the frame. GoodCRC is exempt - see pdDuplicateRx() - and
+        // it is identified by BOTH fields: control messages have no data objects, and GoodCRC shares its
+        // type number (1) with Source_Capabilities, so "type 1" alone would exempt every caps frame from
+        // the duplicate rule. A duplicate is dropped before the state machine sees it, so a
+        // retransmitted caps cannot start a second negotiation and a retransmitted control cannot move
+        // the handshake.
+        const bool goodCrc = n == 0u && type == kPdMsgTypeGoodCrc;
+        if (!goodCrc && pdDuplicateRx((hdr >> kPdHdrIdShift) & kPdHdrIdMask, type, at, s)) {
+            pdQuiet = false;
+            return;
+        }
         if (n == 0u || type != kPdMsgTypeSourceCap) {
             pdQuiet = false;
             pdFrameRow(frameNo, at, f);
@@ -2570,7 +2663,7 @@ class DbyBattery : public IOPMPowerSource {
         pdQuiet = false;
         pdCapsRows(frameNo, at, f, hdr, c, s);
         if (c.idx == 0u || c.src != 0) return;
-        pdHandshake(at, c.v, c.op, s);
+        pdHandshake(at, c.msgid, c.v, c.op, s);
     }
 
     // Accept first, PS_RDY second, each with its own 500 ms; a Reject, Wait or Not_Supported ends this
@@ -2578,11 +2671,15 @@ class DbyBattery : public IOPMPowerSource {
     // capabilities. The handshake is NOT a privileged state: a Source_Capabilities that arrives while the
     // wait is running goes through pdAnswerCaps() exactly like every other frame, and a Request that goes
     // out from it restarts the Accept clock - that is what "the same path" means here.
-    void pdHandshake(unsigned at, unsigned mv, unsigned op, Sample &s) {
-        // The values the PS_RDY row reports. They start as the Request this call is waiting on, and
-        // follow a re-negotiation: a caps answered from inside this loop replaces the Request, so the
-        // contract that PS_RDY confirms is that one, not the one this function was called with.
-        unsigned curMv = mv, curOp = op;
+    //
+    // `reqId` is bookkeeping only. Responses are NOT validated against it: PD numbers each port's own
+    // transmissions, so a source's Accept or PS_RDY carries the next number of the SOURCE's counter and
+    // has nothing to do with the id of the Request it answers (see pdDuplicateRx()). The only id rule
+    // applied to what arrives is the duplicate-frame one, and it is applied to every frame above.
+    void pdHandshake(unsigned at, unsigned reqId, unsigned mv, unsigned op, Sample &s) {
+        // curId is the id of the Request now outstanding, kept so a re-negotiation inside this loop can
+        // be reported and so the accounting is visible in the rows; it never gates anything.
+        unsigned curId = reqId, curMv = mv, curOp = op;
         unsigned stage = 1, waited = 0, elapsedMs = 0, total = 0;
         const unsigned totalCap = 4u * kPdHandshakePolls;   // ~2 s, so no frame stream can hold us
         while (waited < kPdHandshakePolls && total < totalCap) {
@@ -2601,7 +2698,7 @@ class DbyBattery : public IOPMPowerSource {
                 pdTakeFrameFast(&g, s);
                 if (g.rc != 0) {
                     pdQuiet = false;
-                    kprintf("DbyBattery: pd handshake take rc=%d stage=%u\n", g.rc, stage);
+                    kprintf("DbyBattery: pd handshake take rc=%d rel=%d stage=%u\n", g.rc, g.rel, stage);
                     return;
                 }
                 if ((g.status & kPdRxFrameTypeMask) != 0u) {
@@ -2623,6 +2720,19 @@ class DbyBattery : public IOPMPowerSource {
                     static_cast<unsigned>(g.raw[0]) | (static_cast<unsigned>(g.raw[1]) << 8);
                 const unsigned gtype = ghdr & kPdHdrTypeMask;
                 const unsigned gcnt = (ghdr >> kPdHdrCntShift) & kPdHdrCntMask;
+                const unsigned gid = (ghdr >> kPdHdrIdShift) & kPdHdrIdMask;
+                // The same id rule the tail applies, and the only one: a repeat of the last id received
+                // on SOP is a retransmission. GoodCRC is exempt and is identified by both fields (a
+                // control message carries no data objects; type 1 is GoodCRC as a control and
+                // Source_Capabilities as data). It gates nothing else - see pdDuplicateRx() for why an
+                // id is not, and must not be, compared with the id of this sink's Request.
+                const bool gGoodCrc = gcnt == 0u && gtype == kPdMsgTypeGoodCrc;
+                if (!gGoodCrc && pdDuplicateRx(gid, gtype, sec, s)) {
+                    pdQuiet = false;
+                    ++waited;
+                    elapsedMs += kPdHandshakeMs;
+                    continue;
+                }
                 if (gcnt != 0u) {
                     if (gtype != kPdMsgTypeSourceCap) {
                         // A data message this sink has no business answering: only Source_Capabilities
@@ -2648,6 +2758,11 @@ class DbyBattery : public IOPMPowerSource {
                     if (c.idx != 0u && c.src == 0) {
                         stage = 1;
                         waited = 0;
+                        // Accounting only: the row says which Request the Accept clock was restarted
+                        // for and which one it replaced. Nothing downstream compares this id with
+                        // anything the source sends.
+                        kprintf("DbyBattery: pd re-request at=%us id=%u was=%u\n", sec, c.msgid, curId);
+                        curId = c.msgid;
                         curMv = c.v;
                         curOp = c.op;
                     } else {
@@ -2698,27 +2813,58 @@ class DbyBattery : public IOPMPowerSource {
         return rc == 0 ? 1 : 0;
     }
 
-    // One token seen by the tail: take and answer it, or deliberately stand down.
+    // One token seen by the tail: take and answer it, or stand down for a while.
     //
     // The stand-down exists because of the console, not because of the protocol. A take that fails on
-    // 0x48/0x4A/0x80 attempts the 0x4B release itself, but if THAT store fails too the token stays
-    // set, and the next poll - 10 ms later, 6000 times - would re-take the same frame and print the
-    // same row. The ring holds a few hundred lines, so a receiver that breaks mid-boot would erase the
-    // rows that explain why. Hence: a failed take buys 0.5 s of silence, a second buys 2 s, a third
-    // writes the receiver off for the rest of the window with one row saying so. The polls themselves
-    // keep running, so the port status and the summary row still describe what the block did.
+    // 0x48/0x4A/0x80 attempts the 0x4B release itself (pdReleaseRx), and in the common failure that
+    // release LANDS: the token is clear, nothing is holding the buffer, and standing down would be
+    // pure loss - the next frame may be the only Source_Capabilities the boot ever gets, and it waits
+    // tSenderResponse (24-30 ms) for its Request. So a failure with `rel == 0` resets the ladder and
+    // the next poll takes the next frame, 10 ms later.
+    //
+    // Only a take whose release ALSO failed - `rel != 0`, the same token still set - stands down, and
+    // then skipping costs nothing: while the buffer is software-owned no new frame can be latched into
+    // it. That skip is measured in polls by the loop (pdTakeBackoff), never in token events, so it
+    // cannot freeze with no token left to tick it down.
+    //
+    // A receiver that keeps failing is written off, but only for kPdTakeStuckPolls: the forced retry
+    // either clears the ladder or buys another 2 s of silence, and its own failure is silent
+    // (pdRetrySilent). Every row this ladder can emit - taken, stuck, recovered - comes out of the one
+    // shared budget (pdTakeRowAllowed), so a flapping receiver cannot cost more than kPdTakeRows rows
+    // plus the single "capped" notice in the whole window.
     void pdTailToken(unsigned at, unsigned *frames, Sample &s) {
-        if (pdTakeStuck) return;
-        if (pdTakeBackoff > 0u) { --pdTakeBackoff; return; }
+        if (pdTakeBackoff > 0u) return;
+        pdRetrySilent = pdTakeStuck;
         PdFrame tf;
-        if (pdAnswerFrame(*frames + 1u, at, &tf, s) != 0) {
+        const int taken = pdAnswerFrame(*frames + 1u, at, &tf, s);
+        pdRetrySilent = false;
+        if (taken != 0) {
             ++*frames;
+            if ((pdTakeStuck || pdTakeStrikes > 0u) && pdTakeRowAllowed())
+                kprintf("DbyBattery: pd rx recovered at=%us strikes=%u\n", at, pdTakeStrikes);
             pdTakeStrikes = 0;
+            pdTakeStuck = false;
+            pdTakeBackoff = 0;
             return;
         }
-        if (++pdTakeStrikes >= kPdTakeStrikes) {
-            pdTakeStuck = true;
-            kprintf("DbyBattery: pd rx stuck at=%us strikes=%u\n", at, pdTakeStrikes);
+        if (tf.rel == 0) {
+            // The buffer went back: this was a bad frame, not a broken receiver. Nothing to stand down
+            // for, and any write-off is over the moment a take can release the buffer again.
+            if (pdTakeStuck && pdTakeRowAllowed())
+                kprintf("DbyBattery: pd rx recovered at=%us strikes=%u\n", at, pdTakeStrikes);
+            pdTakeStrikes = 0;
+            pdTakeStuck = false;
+            pdTakeBackoff = 0;
+            return;
+        }
+        ++pdTakeStrikes;
+        if (pdTakeStrikes >= kPdTakeStrikes) {
+            if (!pdTakeStuck) {
+                pdTakeStuck = true;
+                if (pdTakeRowAllowed())
+                    kprintf("DbyBattery: pd rx stuck at=%us strikes=%u\n", at, pdTakeStrikes);
+            }
+            pdTakeBackoff = kPdTakeStuckPolls;
             return;
         }
         pdTakeBackoff = kPdTakeBackoff[pdTakeStrikes - 1u];
