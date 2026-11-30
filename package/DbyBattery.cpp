@@ -28,11 +28,13 @@
 //   carrying a READ opcode (kOpForms), no request channel is mapped, and the charger's enable bit is
 //   read without ever being written. Two gates are the whole exception, each narrow and each listed at
 //   the constants it uses: `dby-battery=2` writes the SMB5 input-current block, and `dby-pd=1` opens
-//   the PD PHY, watches its receiver, and (owner authorisation 2026-11-30) sends exactly ONE
-//   Get_Source_Cap so this board's source has something to answer. That frame is a control message with
-//   no data objects and nothing follows it - no Request, no Soft_Reset, no Hard_Reset - so the port
-//   contract cannot move. SMB5's bark/bite watchdog is never touched, and whether the cell is being
-//   charged, and how hard, stays the firmware's decision; nothing here can start, stop or bias it.
+//   the PD PHY, watches its receiver, and (owner authorisation 2026-11-30) sends one Get_Source_Cap so
+//   this board's source has something to answer - the same control frame at most three times, message
+//   ids 0, 1 and 2, each copy carrying the PHY's own retry-3 and after the third nothing more is sent
+//   for the rest of the boot. That frame is a control message with no data objects and nothing follows
+//   it - no Request, no Soft_Reset, no Hard_Reset - so the port contract cannot move. SMB5's bark/bite
+//   watchdog is never touched, and whether the cell is being charged, and how hard, stays the
+//   firmware's decision; nothing here can start, stop or bias it.
 //
 // NO NUMBER IS INVENTED
 //   A field that did not answer is absent from the published dictionary and -1 in
@@ -72,11 +74,14 @@
 //   it is the only thing in this file that writes the PD PHY (USID 2 peripheral 0x17, window 0x1700).
 //   It opens the block in the vendor's own pd_phy_open() order - EN_CONTROL 0x46 cleared then set,
 //   FRAME_FILTER 0x4C = 0x21, the receive buffer released with 0x4B = 0 - polls RX_ACKNOWLEDGE 0x4B for
-//   a waiting token, and then sends ONE Get_Source_Cap (a control frame, no data objects) and takes
-//   whatever the source answers, including a re-send during a ten-second tail. Nothing follows that
-//   frame: no Request, no Soft_Reset, no Hard_Reset, no data object is ever written, and 0x62 (the
-//   first data-object byte) is never touched. Absent or 0, that window is not written at all and the
-//   boot reads exactly like the 2026-11-30 probe.
+//   a waiting token, and then sends a Get_Source_Cap (a control frame, no data objects) up to
+//   kPdTxAttempts = 3 times, message id 0, 1 and 2, and takes whatever the source answers, including a
+//   re-send during a ten-second tail. Nothing follows the last copy: no Request, no Soft_Reset, no
+//   Hard_Reset, no data object is ever written, and 0x62 (the first data-object byte) is never touched.
+//   Absent or 0, that window is not written at all and the boot reads exactly like the 2026-11-30 probe.
+//   The cost is not free and is not deferred: this file's two one-shots run synchronously inside
+//   bsd_autoconf() (see pdphyGetSourceCap()'s doc comment), so a boot with this gate reaches userland
+//   roughly 15 s later than one without it.
 //
 // WHERE THE RESULT IS VISIBLE
 //   native_battery_stats[16], the official ABI, is what powerd and the IORegistry consumers read.
@@ -248,8 +253,8 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 // those are touched by the probe.
 //
 // `dby-pd=1` (owner authorisation 2026-11-30) widens that list in two stages - the vendor open
-// sequence, then one Get_Source_Cap - and the list below is the complete set of bytes this file may
-// ever touch in this window:
+// sequence, then the frame - and the list below is the complete set of bytes this file may ever touch
+// in this window:
 //   read  0x40 MSG_CONFIG       by the census, and again before the transmit stage rewrites it.
 //   write 0x40 MSG_CONFIG       dby-pd=1 only, one value and only when bits 3:0 are not already
 //                               0b0001: the byte with bits 3:0 replaced by 0b0001 (spec revision 1 =
@@ -271,8 +276,12 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 //                               after them, and the first data-object byte - is never written, which is
 //                               the same statement as "no data object is ever sent".
 //   read  0x48 RX_SIZE          only after 0x4B says a frame is latched, and only to learn how many
-//   read  0x4A RX_STATUS        FIFO bytes to take and what the block thought of the frame. Outside
-//                               that they mean nothing, which is why the census never reads them.
+//   read  0x4A RX_STATUS        FIFO bytes to take and what the block thought of the frame. 0x4A is
+//                               also read exactly once more, after every poll has finished, on the one
+//                               path where the frame was stored but no token ever appeared: there it
+//                               distinguishes "the block did latch something and reading 0x4B cleared
+//                               it" from "nothing arrived". Outside those two uses they mean nothing,
+//                               which is why the census never reads them.
 //   read  0x4B RX_ACKNOWLEDGE   bit 0 = RX_BUFFER_TOKEN, "a message is waiting". The driver CONSUMES
 //                               the token by writing 0 after it has taken the message.
 //   write 0x4B RX_ACKNOWLEDGE   0x00 only, and only after the frame (or a stale one) has been taken.
@@ -288,8 +297,10 @@ constexpr uint8_t kSnkDamMask = 0x70u;  // SNK_DAM_MASK GENMASK(6,4), smb5-reg.h
 // 0x40..0x9d span above is read or written by any gate. None of the four transmit bytes is read back
 // after its store: the vendor driver's send path only writes them, a read of the FIFO header has no
 // documented effect, the store's own verdict is the arbiter's DONE status (which writeByte returns),
-// and the frame's verdict is the answer row - no answer means the frame did not leave or was not
-// understood, and the two cannot be told apart from this side in either case.
+// and the frame's verdict is the answer row. A silent answer has three histories and the row now names
+// the one it can: the frame never left, the source did not understand it, or the poll's own read of
+// 0x4B consumed the token it was waiting for - which is why that path reads 0x4A once, after polling
+// has stopped, and prints it beside the last 0x4B value.
 constexpr uint32_t kPpidPdphy = (kPmicUsid << 8) | 0x17u;    // 0x217 PD PHY
 constexpr uint8_t kAdPdMsgConfig = 0x40u, kAdPdTxSize = 0x42u;
 constexpr uint8_t kAdPdTxControl = 0x44u, kAdPdEnControl = 0x46u;
@@ -326,6 +337,10 @@ constexpr unsigned kPdLatePolls = 100u, kPdLateMs = 100u;
 // The FIFO read bound. 30 bytes is 0x80 + 29 = 0x9d, the last address this file may read in the
 // window, and also the longest hex string a 64-byte stack buffer can carry (60 characters + NUL).
 constexpr unsigned kPdMaxRxBytes = 30u;
+// The two halves of that sentence are one constraint, so it is checked rather than restated: the
+// buffers pdHex() fills are char[64] (pdphyGetSourceCap()'s residHex, hex and lateHex), and this makes
+// the "30 bytes fit" claim a compile-time fact instead of a comment a later edit can outgrow.
+static_assert(kPdMaxRxBytes * 2u + 1u <= 64u, "the rx hex buffer must hold every byte plus its NUL");
 
 // Register addresses inside those blocks, each the vendor macro with its block base folded in.
 // MSOC and its copy: fg-util.c:859-910, where the vendor refuses a disagreeing pair. VBAT and VBAT_CP:
@@ -1387,7 +1402,18 @@ class DbyBattery : public IOPMPowerSource {
     //
     // A token is the answer: RX_SIZE 0x48, RX_STATUS 0x4A, at most kPdMaxRxBytes of RX_BUFFER 0x80,
     // then 0x4B = 0 to hand the buffer back. The FIFO bound is a constant, so a size byte that
-    // disagrees with the block's state cannot walk the read past 0x9d.
+    // disagrees with the block's state cannot walk the read past 0x9d. Each of the three takes prints
+    // both the size byte and the number of bytes it actually read, because a FIFO read that stops
+    // answering yields fewer bytes than the size byte promised and the difference is the only evidence
+    // of that.
+    //
+    // A token that never appears is the case the row has to make interpretable, and one assumption is
+    // open: reading 0x4B may consume the token the poll is waiting for, which would produce a silent
+    // result from an answered frame. The loop is therefore left as it was - one read of 0x4B per poll,
+    // no second byte - and after the last poll, only on the rc == 0 && sent == 0 path, one single read
+    // of RX_STATUS 0x4A is printed beside the last 0x4B value. A non-zero status there says the block
+    // did latch something and the 0x4B read took it; two zeroes say nothing arrived. That read is an
+    // observation, not a poll: it runs once, after every window has closed, so it cannot alter a window.
     //
     // Stage C is ten seconds of passive listening after the frame, whatever stage B said. The usual
     // answer to an unexpected control frame is for the source to re-attach and send its capabilities
@@ -1400,21 +1426,30 @@ class DbyBattery : public IOPMPowerSource {
     // back and their values are on the row; the four transmit bytes are not, for the reason the constant
     // list gives. No frame is sent after a failed stage-A byte, and no stage is retried on its own.
     //
-    // Cost: 3.2 s in pdphyListen(), then up to three 500 ms attempts, then the 10 s tail - all on the
-    // caller's thread before this service arms its timers, so a boot with dby-pd=1 publishes its first
-    // sample about 15 s later than one without. That is the price of the evidence, paid once.
+    // Cost, and it is a boot cost rather than a first-sample cost. 3.2 s in pdphyListen(), then up to
+    // three 500 ms attempts, then the 10 s tail - about 15 s, all of it on the caller's thread, and the
+    // caller is not a timer: sheng_battery_probe() (package/BatteryProbe.cpp:40) is called
+    // synchronously by native_legacy_display_late_probe() (package/LegacyDisplayProbe.cpp:940), which
+    // bsd_init.c:1314-1315 calls inside bsd_autoconf(). So this cost is spent before the kernel finishes
+    // configuring itself: a boot with dby-pd=1 and dby-battery=2 - the two the shipped argument line
+    // passes - reaches launchd, and therefore the first published sample, roughly 15 s later than one
+    // without the gate. That is the price of the evidence, paid once per boot, and it is not visible
+    // anywhere as a timeout or an error. The last 0x4B byte read and, on the silent path, one reading of
+    // 0x4A are carried out so the no-answer row can be interpreted (see stage B below).
     void pdphyGetSourceCap(Sample &s) {
         if (pdTxRan) return;
         pdTxRan = true;
         // 0xff is "this row never got that byte", which is not a register value. resid is how many
-        // stale FIFO bytes stage A took, sent is 1 when stage B's poll saw a latched frame.
+        // stale FIFO bytes stage A took and sent is 1 when stage B's poll saw a latched frame; the
+        // three sizes are how many FIFO bytes each take actually read, which can be fewer than the size
+        // byte promised when a read stops answering.
         unsigned cfg = 0xffu, en = 0xffu, filter = 0xffu;
         int resid = 0, sent = 0, rxSize = -1;
-        unsigned rxStatus = 0xffu;
+        unsigned rxStatus = 0xffu, rxBytes = 0;
         int stage = 1, rc = 0;
         char residHex[64] = "--", hex[64] = "--", lateHex[64] = "--";
         int lateSize = -1;
-        unsigned lateStatus = 0xffu;
+        unsigned lateStatus = 0xffu, lateBytes = 0;
 
         // ---- stage A: the four bytes that have to agree before a frame may be sent -----------------
         rc = pdShape(kAdPdMsgConfig, 0x0fu, kPdMsgConfigSinkValue, &cfg, s);
@@ -1454,12 +1489,16 @@ class DbyBattery : public IOPMPowerSource {
         }
 
         // ---- stage B: the frame, at most kPdTxAttempts times ---------------------------------------
+        // txAck is the last byte actually read out of 0x4B by the last attempt's poll: 0 means the
+        // window really was closed, 0xff means the poll never got a byte through at all (which the
+        // rc != 0 path below reports instead, so the two cannot be confused on the row).
         int why = 0;
+        unsigned txAck = 0xffu;
         for (unsigned attempt = 0; attempt < kPdTxAttempts && !sent; ++attempt) {
             rc = pdSendFrame(attempt, &stage, s);
             if (rc != 0) break;
             stage = 8;
-            const int token = pdWaitToken(kPdTxPolls, kPdTxPollMs, &why, s);
+            const int token = pdWaitToken(kPdTxPolls, kPdTxPollMs, &why, &txAck, s);
             if (token < 0) { rc = 10 + why; break; }
             if (token == 0) {
                 if (attempt + 1u < kPdTxAttempts) IOSleep(kPdTxGapMs);
@@ -1467,27 +1506,47 @@ class DbyBattery : public IOPMPowerSource {
             }
             sent = 1;                    // a frame was latched: that is the answer, taken or not
             stage = 9;
-            unsigned taken = 0;
-            rc = pdTakeFrame(&rxSize, &rxStatus, &taken, hex, s);
+            rc = pdTakeFrame(&rxSize, &rxStatus, &rxBytes, hex, s);
             break;
         }
 
         // ---- stage C: ten seconds of listening, whether or not stage B got an answer -----------------
-        const int late = pdWaitToken(kPdLatePolls, kPdLateMs, &why, s);
+        unsigned lateAck = 0xffu;
+        const int late = pdWaitToken(kPdLatePolls, kPdLateMs, &why, &lateAck, s);
         if (late < 0) {
             kprintf("DbyBattery: pdphy rx-late stopped: read 0x4b why=%d\n", why);
         } else if (late == 1) {
-            unsigned taken = 0;
-            const int lrc = pdTakeFrame(&lateSize, &lateStatus, &taken, lateHex, s);
+            const int lrc = pdTakeFrame(&lateSize, &lateStatus, &lateBytes, lateHex, s);
             if (lrc != 0) kprintf("DbyBattery: pdphy rx-late failed rc=%d\n", lrc);
+        }
+
+        // ---- the silent-transmit observation --------------------------------------------------------
+        // Only on the one path where every frame was stored and no token ever appeared (rc == 0 &&
+        // sent == 0) and only after every poll has stopped, one read of RX_STATUS 0x4A. It exists to
+        // tell two histories apart that the 0x4B poll cannot: if the block had latched the answer but
+        // reading 0x4B clears the token, this byte is non-zero and ack is 0; if the source never
+        // answered, both are 0. It is deliberately NOT another poll - reading 0x4A inside the loop
+        // would be a new transaction per poll with side effects of its own that nothing here measured.
+        // 0xff means that single read failed, and the why is on its own row right after, so 0xff is
+        // never read as a register value. When stage C did take a late frame the same row prints the
+        // post-take status; rx-late is then the row that decides, and this one describes stage B only.
+        if (rc == 0 && sent == 0) {
+            unsigned status = 0xffu;
+            uint8_t st = 0;
+            const Why sw = readByte(kPpidPdphy, kAdPdRxStatus, &st, s);
+            if (sw == kWhyOk) status = static_cast<unsigned>(st);
+            else kprintf("DbyBattery: pdphy tx no-answer: read 0x4a why=%d\n", static_cast<int>(sw));
+            kprintf("DbyBattery: pdphy tx no-answer attempts=%u ack=0x%02x status=0x%02x\n",
+                  kPdTxAttempts, txAck, status);
         }
 
         kprintf("DbyBattery: pdphy tx src-cap cfg=0x%02x en=0x%02x filter=0x%02x resid=%d sent=%d\n",
               cfg, en, filter, resid, sent);
-        kprintf("DbyBattery: pdphy rx size=%d status=0x%02x data=%s\n", rxSize, rxStatus, hex);
+        kprintf("DbyBattery: pdphy rx size=%d status=0x%02x bytes=%u data=%s\n", rxSize, rxStatus,
+              rxBytes, hex);
         if (lateSize >= 0)
-            kprintf("DbyBattery: pdphy rx-late size=%d status=0x%02x data=%s\n", lateSize,
-                  lateStatus, lateHex);
+            kprintf("DbyBattery: pdphy rx-late size=%d status=0x%02x bytes=%u data=%s\n", lateSize,
+                  lateStatus, lateBytes, lateHex);
         if (rc != 0) kprintf("DbyBattery: pdphy tx abort stage=%d rc=%d\n", stage, rc);
     }
 
@@ -1573,11 +1632,19 @@ class DbyBattery : public IOPMPowerSource {
 
     // 1 = a frame is latched, 0 = the window closed with no frame, -1 = the token byte stopped
     // answering (its Why lands in *why, so the row says a read failed instead of guessing "nothing").
-    int pdWaitToken(unsigned polls, unsigned ms, int *why, Sample &s) {
+    // *lastAck is how the caller can tell a closed window from a poll that never read a byte: it keeps
+    // the last value 0x4B actually returned, and stays 0xff when no read succeeded, which is not a
+    // register value. Nothing else is read here - the loop is one byte, so a silent window costs reads
+    // of 0x4B and no transaction anywhere else. In particular 0x4A is not touched: whether reading
+    // 0x4B consumes the token is unmeasured, and adding a second byte per poll would have added an
+    // unmeasured side effect to every poll instead of one observation after the last one.
+    int pdWaitToken(unsigned polls, unsigned ms, int *why, unsigned *lastAck, Sample &s) {
+        *lastAck = 0xffu;
         for (unsigned poll = 0; poll < polls; ++poll) {
             uint8_t ack = 0;
             const Why w = readByte(kPpidPdphy, kAdPdRxAcknowledge, &ack, s);
             if (w != kWhyOk) { *why = static_cast<int>(w); return -1; }
+            *lastAck = static_cast<unsigned>(ack);
             if ((ack & (1u << kPdRxBufferTokenBit)) != 0) return 1;
             if (poll + 1u < polls) IOSleep(ms);
         }
@@ -2289,11 +2356,17 @@ public:
         // purpose. pdphyListen() can sleep up to kPdWatchPolls * kPdWatchMs = 3.2 s,
         // pdphyGetSourceCap() adds up to three 500 ms attempts and the ten-second tail, and the two
         // timers run on the default IOKit work loop, which every other driver shares - the same loop
-        // this file was already fixed once for holding (see kPolls). The caller here is the boot path
-        // that called census(), so the cost is paid once, before the first sample, and only on a boot
-        // whose owner asked for the gate; on such a boot the first publish is therefore about 15 s
-        // later than on one without it. The tallies of this probe land in `watch`, never in a published
-        // sample.
+        // this file was already fixed once for holding (see kPolls).
+        //
+        // The caller is the boot path, not a timer, and the difference is the whole cost: startService()
+        // is reached from sheng_battery_probe(), which native_legacy_display_late_probe()
+        // (package/LegacyDisplayProbe.cpp:940) calls synchronously, and bsd_init.c:1314-1315 calls that
+        // function inside bsd_autoconf(). Nothing below yields to the boot: the ~15 s of 3.2 s listen +
+        // <= 1.5 s of attempts + 10 s tail therefore lands inside bsd_autoconf(), before the kernel
+        // finishes configuring itself, so boot and userland startup both move about 15 s later - not
+        // just this service's first published sample. That is the price of the evidence on a boot whose
+        // owner asked for both gates (board.toml passes dby-battery=2 and dby-pd=1), and the tallies of
+        // this probe land in `watch`, never in a published sample.
         if (pdListen) {
             Sample watch = {};
             pdphyListen(watch);
