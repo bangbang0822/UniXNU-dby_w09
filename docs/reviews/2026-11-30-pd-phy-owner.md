@@ -1308,6 +1308,20 @@ findings belong to is the first thing that was owed; it is not that authorisatio
 `Request` must not be flashed until the owner's authorisation is given and written into `porting.toml` as
 its own entry.
 
+**Update, 2026-12-01 11:57.** Everything above describes the state at 2026-12-01 04:0x and is kept as that
+history. At 2026-12-01 11:57 the owner explicitly authorised writing the PD data object at `0x62..0x65` - the
+four bytes of the `Request`'s RDO - and therefore sending a `Request` frame and attempting the 9 V contract,
+and the authorisation is recorded in `porting.toml` as its own findings entry in the `power` area rather than
+inside a limit. The sentence above that the payload must not be flashed is lifted at that moment, and the
+image the authorisation is executed with is `payload-request6.img` (payload sha256 `e061d788…`), written to
+the `preload` partition and to no other. The scope is exactly those four bytes and that one frame: the
+interrupt enable `INT_EN_SET 0x15`, `0x11` (`SET_TYPE`), `0x14` (`LATCHED_CLR`), `0x16` (`EN_CLR`), any write
+in the TYPEC block at peripheral `0x15`, VADC/ADC5 including the `0x42..0x47` sequence a VBUS voltage reading
+would need, the PM8150 RPMh regulator `ldoa2` that powers this PHY at 3.072 V, and `userdata` all stay
+unauthorised, each needing its own sentence before it is written. And it is an authorisation, not a
+measurement: no boot has printed `pd ps-rdy`, no contract has been observed, and `hardware_tested` stays false
+for this image.
+
 `0x42` is the one place where "the write set grew" needs a qualifier, and it is not a new address: the size
 register keeps its address and its values grow from `0x01` to `0x01` or `0x05` - a control frame or a frame
 with exactly one data object. That is a second call site, not a new address. The rest of the list is
@@ -1538,6 +1552,20 @@ sense (does a source answer the probe, and does the receive path work), and a pa
 `0x62..0x65` can answer all of it. What the on-device round therefore proves, if it proves anything, is
 the receive ladder and the reply path up to the point where a `Request` would leave; the negotiation
 itself remains a host-compiled artefact until the owner's sentence exists.
+
+**Update, 2026-12-01 11:57.** The paragraphs above record the 2026-12-01 04:0x decision and are kept as that
+history rather than rewritten. At 2026-12-01 11:57 the owner took the branch this section left open: he
+explicitly authorised writing the PD data object at `0x62..0x65` - the `Request`'s four RDO bytes - and
+therefore sending one `Request` frame and attempting the 9 V contract. That is the entry I4 and this section
+said was owed, and it is written into `porting.toml` as its own findings entry in the `power` area; the
+read-only variant described above is no longer the image this round executes, and `payload-request6.img`
+(payload sha256 `e061d788…`) is written to `preload` and to no other partition. The boundary the authorisation
+does not cross is repeated here so it cannot be read as wider than it is: `INT_EN_SET 0x15`, `0x11`
+(`SET_TYPE`), `0x14` (`LATCHED_CLR`), `0x16` (`EN_CLR`), any write in the TYPEC block at peripheral `0x15`,
+VADC/ADC5 including the `0x42..0x47` sequence a VBUS reading would need, the PM8150 RPMh regulator `ldoa2`,
+and `userdata` remain unauthorised, each needing its own. It is still an authorisation and not a result: the
+rows this section names as missing - `pd ps-rdy`, a contract, any current attributable to PD - are still
+missing, and `hardware_tested` stays false until one prints.
 
 ### J7. Five known minors, deliberately kept
 
@@ -1844,6 +1872,13 @@ the record must not quietly absorb it. If the authorisation is given, the same r
 does with the answer: `Accept` opens the second 500 ms window, `PS_RDY` makes the contract (`pd ps-rdy ...
 contract=9000mV/1500mA` is the row that would prove it), and `Reject`, `Wait` or `Not_Supported` ends the
 attempt with nothing re-sent.
+
+**Update, 2026-12-01 11:57.** This section describes the state at 2026-12-01 04:0x and is kept as that history.
+At 2026-12-01 11:57 the owner authorised the write this paragraph says was not authorised - `0x62..0x65` and
+the `Request` frame that would carry the `0x23025896` RDO computed above - recorded as its own findings entry
+in the `power` area of `porting.toml`, so the next step is no longer blocked on that line and the image being
+executed is `payload-request6.img` (payload sha256 `e061d788…`). What the source answers remains unmeasured,
+and nothing here claims a contract.
 
 ### K9. What this round did not do
 
