@@ -1,0 +1,64 @@
+name: build-bt-bluetool
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - bt-bluetool-ci
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout device branch
+        uses: actions/checkout@v4
+
+      - name: Clone UniXNU core scripts
+        run: |
+          git clone --depth 1 --branch dby-w09 https://github.com/bangbang0822/UniXNU-core-dby-w09.git UniXNU
+
+      - name: Extract 21H461 bluetoothd and launchd.plist from Apple CDN
+        run: |
+          python3 -m pip install --break-system-packages remotezip
+          python3 - <<'PY'
+          from remotezip import RemoteZip
+          url = 'https://updates.cdn-apple.com/2025SpringFCS/fullrestores/122-77166/DCA6CFE8-90E9-4B92-880D-3DE171798E40/iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw'
+          with RemoteZip(url) as z:
+              z.extract('044-76040-038.dmg', '/tmp')
+          PY
+          mkdir -p /tmp/os21h461 /tmp/xpc-in
+          hdiutil attach /tmp/044-76040-038.dmg -nobrowse -readonly -mountpoint /tmp/os21h461
+          cp -p /tmp/os21h461/usr/sbin/bluetoothd /tmp/bluetoothd
+          cp -p /tmp/os21h461/System/Library/xpc/* /tmp/xpc-in/ || true
+          hdiutil detach /tmp/os21h461
+          rm -f /tmp/044-76040-038.dmg
+          ls -la /tmp/bluetoothd /tmp/xpc-in/launchd.plist
+
+      - name: Build BlueTool and patch/re-sign 21H461 bluetoothd + launchd cache
+        env:
+          T970_QCA_BLUETOOTH_DIR: ${{ github.workspace }}/drivers/QcaBluetooth
+          UNIXNU_DIR: ${{ github.workspace }}/UniXNU
+        run: |
+          python3 scripts/build-dby-bluetool.py \
+            --cache-in /tmp/xpc-in/launchd.plist \
+            --bluetoothd /tmp/bluetoothd \
+            --volatile-root-keys \
+            --out /tmp/bt-out
+          ls -la /tmp/bt-out/bin /tmp/bt-out/xpc
+          cat /tmp/bt-out/report.json
+
+      - name: Upload dby-bt-userland-21H461 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dby-bt-userland-21H461
+          path: |
+            /tmp/bt-out/bin/BlueTool
+            /tmp/bt-out/bin/bluetoothd
+            /tmp/bt-out/xpc/launchd.plist
+            /tmp/bt-out/xpc/launchd.plist.sig
+            /tmp/bt-out/report.json
+          retention-days: 7
